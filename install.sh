@@ -82,6 +82,7 @@ if [ "$PACKAGE_DIR" != "$CONFIG_DIR/plugins/flow" ]; then
   done < <(find "$PACKAGE_DIR" -maxdepth 1 -type f -print0)
   copy_tree "$PACKAGE_DIR/templates" "$CONFIG_DIR/plugins/flow/templates"
   copy_tree "$PACKAGE_DIR/global" "$CONFIG_DIR/plugins/flow/global"
+  copy_tree "$PACKAGE_DIR/docs" "$CONFIG_DIR/plugins/flow/docs"
 fi
 
 # 3. The configuration: merge, never replace.
