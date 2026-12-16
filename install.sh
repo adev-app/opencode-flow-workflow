@@ -119,8 +119,18 @@ const merged = {
   ...ours,
   ...existing,
   worktree: { ...ours.worktree, ...(existing.worktree ?? {}) },
-  permissions: [...ours.permissions, ...(existing.permissions ?? [])],
 }
+// The rules are compared by their content, so that a second run does not
+// write the same rule twice.
+const seen = new Set()
+const permissions = []
+for (const rule of [...ours.permissions, ...(existing.permissions ?? [])]) {
+  const key = JSON.stringify([rule.action, rule.resource, rule.effect])
+  if (seen.has(key)) continue
+  seen.add(key)
+  permissions.push(rule)
+}
+merged.permissions = permissions
 fs.writeFileSync(path, JSON.stringify(merged, null, 2) + "\n")
 console.log("  merged  opencode.jsonc")
 NODE
