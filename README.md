@@ -131,3 +131,24 @@ places.
 - No npm dependency of the plugin itself. The published `@opencode-ai/plugin`
   package lags behind the runtime of the binary, so the plugin imports
   nothing and types its context structurally.
+
+## Publish
+
+The package is a git repository, so it can go to GitHub as it is:
+
+```bash
+cd ~/.config/opencode/plugins/flow
+git remote add origin git@github.com:<user>/flow-workflow.git
+git push -u origin main
+```
+
+A clone of that repository installs the same way:
+
+```bash
+git clone git@github.com:<user>/flow-workflow.git
+bash flow-workflow/install.sh
+```
+
+Two things to decide before the first push: a license, and whether the
+`scaffold.ts` and the templates stay generic or get adapted to the projects of
+the owner.
