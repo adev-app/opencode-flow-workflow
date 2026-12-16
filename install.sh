@@ -146,7 +146,19 @@ if [ -f "$PACKAGE_DIR/global/flow.json" ]; then
   fi
 fi
 
-# 5. The official shadcn skill. It comes from the network, so it is installed
+# 5. Git has to accept the repositories of the machine. The worktree of
+#    OpenCode is created by its own git strategy, which runs git without an
+#    exception. Without it git refuses a repository that belongs to another
+#    user with "detected dubious ownership" and no flow can start.
+if git config --system --replace-all safe.directory '*' 2>/dev/null; then
+  say "git: safe.directory = * (system wide)"
+elif git config --global --replace-all safe.directory '*' 2>/dev/null; then
+  say "git: safe.directory = * (for this user)"
+else
+  say "git: safe.directory could not be set, a flow may refuse a repository"
+fi
+
+# 6. The official shadcn skill. It comes from the network, so it is installed
 #    when it is missing. The skills of this package need no network.
 if [ "$SHADCN" != "no" ]; then
   installed=""

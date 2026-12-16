@@ -1,18 +1,25 @@
+import { mkdirSync, rmSync } from "node:fs"
+import { join, resolve } from "node:path"
 import {
   detectTestCommand,
   parseModelRef,
   slugify,
 } from "./config.ts"
 import {
+  ensureSafeDirectory,
   gitBranch,
   gitCommitAll,
   gitDeleteBranch,
   gitDiffStat,
   gitEnsureBranch,
+  gitHasCommit,
   gitHeadSha,
+  gitInitialCommit,
   gitIsClean,
   gitMerge,
   gitMergeAbort,
+  gitWorktreeAdd,
+  gitWorktreeRemove,
   runCommand,
 } from "./runner.ts"
 import {
@@ -161,8 +168,60 @@ async function createWorkerSession(
   return sessionID
 }
 
-async function runChecks(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<CheckOutcome[]> {
-  const outcomes: CheckOutcome[] = []
+/**
+ * Create the worktree of the task.
+ *
+ * The strategy of OpenCode is used when it works. When it refuses the
+ * repository, git creates the worktree itself, so that a task is not lost to
+ * a git that does not like the ownership of the project.
+ */
+async function createWorktree(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<string> {
+  try {
+    const worktree = await ctx.worktree.create({
+      projectID: flow.projectID,
+      name: flow.slug,
+      ...(config.worktree.directory ? { directory: config.worktree.directory } : {}),
+    })
+    return worktree.directory
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    const base = resolve(flow.projectDir, config.worktree.directory ?? "../.opencode-worktrees")
+    const directory = join(base, flow.slug)
+    try {
+      mkdirSync(base, { recursive: true })
+    } catch {}
+    const result = await gitWorktreeAdd(flow.projectDir, directory, flow.branch!, flow.baseSha!)
+    if (!result.ok) {
+      throw new Error(
+        [
+          "The worktree of the task could not be created.",
+          "",
+          `The strategy of OpenCode said: ${reason}`,
+          "",
+          "Git said:",
+          result.output,
+          "",
+          `When git complains about "dubious ownership", the repository belongs to another user. Then this helps: git config --system --add safe.directory ${flow.projectDir}`,
+        ].join("\n"),
+      )
+    }
+    return directory
+  }
+}
+
+/** Remove the worktree of the task, with git itself when OpenCode does not know it. */
+async function removeWorktree(ctx: Ctx, flow: FlowRecord): Promise<void> {
+  try {
+    await ctx.worktree.remove({ projectID: flow.projectID, directory: flow.worktreeDir!, force: false })
+    return
+  } catch {}
+  await gitWorktreeRemove(flow.projectDir, flow.worktreeDir!)
+  try {
+    rmSync(flow.worktreeDir!, { recursive: true, force: true })
+  } catch {}
+}
+
+async function runChecks(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<CheckOutcome[]> {  const outcomes: CheckOutcome[] = []
   for (const check of config.checks) {
     if (!check.command) continue
     const result = await runCommand({
@@ -232,20 +291,35 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
 
     flow.baseBranch = await gitBranch(flow.projectDir)
     flow.baseSha = await gitHeadSha(flow.projectDir)
-    if (!flow.baseSha) {
-      throw new Error(
-        "The project has no commit yet. The flow needs at least one commit to create the worktree. Commit the current state first.",
+    flow.branch = `${config.worktree.branchPrefix}${flow.slug}`
+
+    // Git refuses a repository that belongs to another user, which is the
+    // normal case when the server runs as root. The worktree of OpenCode is
+    // created by its own git strategy, so the entry has to exist before.
+    const safeDirectory = await ensureSafeDirectory(flow.projectDir)
+
+    // A worktree needs a commit to start from. A fresh project gets one, so
+    // that the flow does not stop at the first step.
+    if (!(await gitHasCommit(flow.projectDir))) {
+      const sha = await gitInitialCommit(flow.projectDir, "chore: initial commit")
+      if (!sha) {
+        throw new Error(
+          "The project has no commit yet and the flow could not create the first one. Commit the current state and start the flow again.",
+        )
+      }
+      flow.baseSha = sha
+      flow.baseBranch = (await gitBranch(flow.projectDir)) ?? flow.baseBranch
+      await sendUpdate(
+        ctx,
+        flow,
+        config,
+        `[flow ${flow.id}] The project had no commit yet. The flow created the first one (${sha.slice(0, 7)}), so that the worktree could be created.`,
       )
     }
 
-    const worktree = await ctx.worktree.create({
-      projectID: flow.projectID,
-      name: flow.slug,
-      ...(config.worktree.directory ? { directory: config.worktree.directory } : {}),
-    })
-    flow.worktreeDir = worktree.directory
-    flow.branch = `${config.worktree.branchPrefix}${flow.slug}`
-    await gitEnsureBranch(flow.worktreeDir, flow.branch)
+    const worktree = await createWorktree(ctx, flow, config)
+    flow.worktreeDir = worktree
+    await gitEnsureBranch(flow.worktreeDir, flow.branch!)
 
     flow.implementerSessionID = await createWorkerSession(ctx, {
       title: `flow:${flow.slug} implementer`,
@@ -415,7 +489,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
 
     if (config.merge.cleanupWorktree && mergeNote.startsWith("Merged")) {
       try {
-        await ctx.worktree.remove({ projectID: flow.projectID, directory: flow.worktreeDir!, force: false })
+        await removeWorktree(ctx, flow)
         if (config.merge.deleteBranch && flow.branch) await gitDeleteBranch(flow.projectDir, flow.branch)
       } catch {}
     }

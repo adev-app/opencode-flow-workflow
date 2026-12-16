@@ -74,6 +74,48 @@ export async function git(dir: string, args: string[]): Promise<string> {
   return result.output.trim()
 }
 
+/**
+ * Tell git that it may work in a repository, whatever user owns it.
+ *
+ * The worktree of OpenCode is created by its own git strategy, which runs
+ * git without this option. Without the entry it refuses the repository with
+ * "detected dubious ownership" and the flow cannot start.
+ */
+export async function ensureSafeDirectory(dir: string): Promise<boolean> {
+  const system = await runCommand({
+    command: `git config --system --add safe.directory ${JSON.stringify(dir)}`,
+    cwd: dir,
+    timeoutMs: 30_000,
+  })
+  if (system.ok) return true
+  const global = await runCommand({
+    command: `git config --global --add safe.directory ${JSON.stringify(dir)}`,
+    cwd: dir,
+    timeoutMs: 30_000,
+  })
+  return global.ok
+}
+
+/** The first commit of a repository, or undefined when there is none. */
+export async function gitHasCommit(dir: string): Promise<boolean> {
+  const out = await git(dir, ["rev-parse", "--verify", "HEAD"])
+  return Boolean(out) && !out.startsWith("fatal")
+}
+
+/** Commit everything that is there, when the repository has no commit yet. */
+export async function gitInitialCommit(dir: string, message: string): Promise<string | undefined> {
+  await git(dir, ["add", "-A"])
+  const status = await git(dir, ["status", "--porcelain"])
+  const empty = await runCommand({
+    command: "git -c safe.directory=* commit --allow-empty -m " + JSON.stringify(message),
+    cwd: dir,
+    timeoutMs: 120_000,
+  })
+  if (!empty.ok) return undefined
+  if (!status) return await gitHeadSha(dir)
+  return await gitHeadSha(dir)
+}
+
 export async function gitBranch(dir: string): Promise<string | undefined> {
   const out = await git(dir, ["rev-parse", "--abbrev-ref", "HEAD"])
   if (!out || out.startsWith("fatal")) return undefined
@@ -107,6 +149,32 @@ export async function gitCommitAll(dir: string, message: string): Promise<string
 
 export async function gitDeleteBranch(dir: string, branch: string): Promise<void> {
   await git(dir, ["branch", "-D", branch])
+}
+
+/**
+ * Create a worktree with git itself, for the case that the strategy of
+ * OpenCode refuses the repository.
+ */
+export async function gitWorktreeAdd(
+  dir: string,
+  worktreeDir: string,
+  branch: string,
+  baseSha: string,
+): Promise<CommandResult> {
+  return runCommand({
+    command: `git -c safe.directory=* worktree add -b ${branch} ${JSON.stringify(worktreeDir)} ${baseSha}`,
+    cwd: dir,
+    timeoutMs: 180_000,
+  })
+}
+
+/** Remove a worktree with git itself. */
+export async function gitWorktreeRemove(dir: string, worktreeDir: string): Promise<void> {
+  await runCommand({
+    command: `git -c safe.directory=* worktree remove --force ${JSON.stringify(worktreeDir)}`,
+    cwd: dir,
+    timeoutMs: 120_000,
+  })
 }
 
 /** Merge a branch into the current branch of a checkout. Returns the output. */

@@ -77,6 +77,28 @@ permissions:
   - action: shell
     resource: "git clean -*"
     effect: deny
+  # The orchestrator commits the files it changed itself, but only those.
+  - action: shell
+    resource: "git add *"
+    effect: allow
+  - action: shell
+    resource: "git commit *"
+    effect: allow
+  - action: shell
+    resource: "git commit -a *"
+    effect: deny
+  - action: shell
+    resource: "git commit -am *"
+    effect: deny
+  - action: shell
+    resource: "git commit --all *"
+    effect: deny
+  - action: shell
+    resource: "git commit -a"
+    effect: deny
+  - action: shell
+    resource: "git commit --all"
+    effect: deny
   - action: shell
     resource: "npm publish *"
     effect: deny
@@ -166,6 +188,8 @@ What you never run: `sudo`, `su`, `systemctl`, `service`, `apt`, `git push`,
    `chore(project): the check for the lint uses the script of the workspace`.
 5. If the fix needs a change in the application code, it is a task for the
    implementer. Say so and let the flow do it.
+6. A project without a commit is not your problem: the flow creates the first
+   commit itself when it starts. You never write that commit by hand.
 
 ## Phase 1 — clarify
 
