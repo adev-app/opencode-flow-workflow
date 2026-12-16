@@ -1,0 +1,460 @@
+import {
+  detectTestCommand,
+  parseModelRef,
+  slugify,
+} from "./config.ts"
+import {
+  gitBranch,
+  gitCommitAll,
+  gitDeleteBranch,
+  gitDiffStat,
+  gitEnsureBranch,
+  gitHeadSha,
+  gitIsClean,
+  gitMerge,
+  gitMergeAbort,
+  runCommand,
+} from "./runner.ts"
+import {
+  buildFixPrompt,
+  buildImplementerPrompt,
+  buildReviewResponsePrompt,
+  buildReviewerPrompt,
+  parseReport,
+  parseVerdict,
+  MARKER_REPORT,
+  MARKER_APPROVED,
+  MARKER_CHANGES,
+} from "./protocol.ts"
+import type { CheckOutcome, Ctx, FlowConfig, FlowRecord } from "./types.ts"
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** The text of the last assistant message of a session. */
+async function lastAssistantText(ctx: Ctx, sessionID: string): Promise<string> {
+  try {
+    const messages = (await ctx.session.context({ sessionID })) as any[]
+    if (!Array.isArray(messages)) return ""
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index]
+      if (message?.type !== "assistant" && message?.role !== "assistant") continue
+      const content = message.content ?? message.parts ?? []
+      const texts: string[] = []
+      for (const part of Array.isArray(content) ? content : []) {
+        if (part?.type === "text" && typeof part.text === "string") texts.push(part.text)
+      }
+      if (texts.length > 0) return texts.join("\n")
+    }
+  } catch {}
+  return ""
+}
+
+async function waitForMarker(ctx: Ctx, sessionID: string, marker: string, timeoutMs: number): Promise<string> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const text = await lastAssistantText(ctx, sessionID)
+    if (text && text.includes(marker)) return text
+    await sleep(1000)
+  }
+  return ""
+}
+
+/**
+ * Wait until the agent of a session has stopped working on the current turn.
+ *
+ * `session.wait` is used instead of the `session.idle` event, because an event
+ * is only delivered to the plugin instances of the location of the session,
+ * and the worker sessions live in the worktree, not in the project.
+ */
+async function waitForTurn(ctx: Ctx, sessionID: string, deadline: number): Promise<void> {
+  while (Date.now() < deadline) {
+    try {
+      await ctx.session.wait({ sessionID })
+    } catch {}
+    try {
+      const info = await ctx.session.get({ sessionID })
+      const busy = info?.time?.busy ?? 0
+      const idle = info?.time?.idle ?? 0
+      if (idle > busy) return
+    } catch {}
+    await sleep(200)
+  }
+  throw new Error(`the session ${sessionID} did not finish within the time limit`)
+}
+
+/**
+ * Send a prompt to a worker session and wait until it produced the expected
+ * marker. The session keeps its context, so the next round continues in the
+ * same conversation.
+ */
+async function promptAndWait(
+  ctx: Ctx,
+  sessionID: string,
+  text: string,
+  timeoutMs: number,
+  marker: string,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs
+  await ctx.session.prompt({ sessionID, text })
+  await waitForTurn(ctx, sessionID, deadline)
+  await sleep(500)
+
+  const first = await lastAssistantText(ctx, sessionID)
+  if (first && first.includes(marker)) return first
+
+  const withMarker = await waitForMarker(ctx, sessionID, marker, 30_000)
+  if (withMarker) return withMarker
+
+  await ctx.session.prompt({
+    sessionID,
+    text: `Your previous answer did not contain the marker \`${marker}\`. Answer again with the complete result and end with the marker on its own line.`,
+  })
+  await waitForTurn(ctx, sessionID, Date.now() + 300_000)
+  await sleep(500)
+  const second = await lastAssistantText(ctx, sessionID)
+  if (second && second.includes(marker)) return second
+  throw new Error(`the session ${sessionID} did not produce the marker ${marker}`)
+}
+
+async function waitForLocation(ctx: Ctx, sessionID: string, directory: string, timeoutMs = 60_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const session = await ctx.session.get({ sessionID })
+      if (session?.location?.directory === directory) return true
+    } catch {}
+    await sleep(250)
+  }
+  return false
+}
+
+async function createWorkerSession(
+  ctx: Ctx,
+  options: {
+    title: string
+    agent: string
+    projectDir: string
+    worktreeDir: string
+    model?: { providerID: string; id: string; variant?: string }
+  },
+): Promise<string> {
+  let sessionID = ""
+  try {
+    const created = await ctx.session.create({
+      title: options.title,
+      agent: options.agent,
+      location: { directory: options.projectDir },
+      ...(options.model ? { model: options.model } : {}),
+    })
+    sessionID = created?.id ?? created?.sessionID ?? ""
+  } catch {
+    const created = await ctx.session.create({
+      title: options.title,
+      agent: options.agent,
+      ...(options.model ? { model: options.model } : {}),
+    })
+    sessionID = created?.id ?? created?.sessionID ?? ""
+  }
+  if (!sessionID) throw new Error(`could not create the ${options.agent} session`)
+  await ctx.session.move({ sessionID, directory: options.worktreeDir })
+  await waitForLocation(ctx, sessionID, options.worktreeDir)
+  return sessionID
+}
+
+async function runChecks(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<CheckOutcome[]> {
+  const outcomes: CheckOutcome[] = []
+  for (const check of config.checks) {
+    if (!check.command) continue
+    const result = await runCommand({
+      command: check.command,
+      cwd: flow.worktreeDir!,
+      timeoutMs: check.timeoutMs ?? config.test.timeoutMs,
+      env: {
+        ...config.test.env,
+        FLOW_BASE_SHA: flow.baseSha ?? "",
+        FLOW_WORKTREE: flow.worktreeDir ?? "",
+      },
+    })
+    if (result.exitCode === 127) {
+      throw new Error(
+        `The check command "${check.command}" does not exist in this project. Fix the list of checks in .opencode/flow.json.`,
+      )
+    }
+    outcomes.push({
+      name: check.name,
+      command: check.command,
+      ok: result.ok,
+      severity: check.severity ?? "error",
+      output: result.output,
+    })
+    if (!result.ok && (check.severity ?? "error") === "error") break
+  }
+  return outcomes
+}
+
+function describeChecks(outcomes: CheckOutcome[]): string {
+  if (outcomes.length === 0) return "The project has no checks configured."
+  return outcomes
+    .map((outcome) => `### ${outcome.name} (${outcome.ok ? "passed" : "failed"})\n\nCommand: \`${outcome.command}\`\n\n\`\`\`\n${outcome.output}\n\`\`\``)
+    .join("\n\n")
+}
+
+async function sendUpdate(ctx: Ctx, flow: FlowRecord, config: FlowConfig, text: string) {
+  if (config.progressUpdates === "off") return
+  try {
+    await ctx.session.synthetic({ sessionID: flow.orchestratorSessionID, text })
+  } catch {}
+}
+
+function flowSummary(flow: FlowRecord): string {
+  const lines = [
+    `Flow: ${flow.id}`,
+    `Task: ${flow.spec.title}`,
+    `State: ${flow.state}`,
+  ]
+  if (flow.worktreeDir) lines.push(`Worktree: ${flow.worktreeDir}`)
+  if (flow.branch) lines.push(`Branch: ${flow.branch}`)
+  if (flow.baseBranch) lines.push(`Base branch: ${flow.baseBranch}`)
+  return lines.join("\n")
+}
+
+/** The whole pipeline: worktree, implementer, tests, checks, reviewer, merge. */
+export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<void> {
+  try {
+    // ---------------------------------------------------------------- prepare
+    flow.state = "created"
+    flow.testCommand = flow.spec.testCommand ?? config.test.command ?? detectTestCommand(flow.projectDir)
+    if (!flow.testCommand) {
+      throw new Error(
+        "NO_TEST_COMMAND: The project has no detectable test command. The orchestrator has to ask the human for one and start the flow again.",
+      )
+    }
+
+    flow.baseBranch = await gitBranch(flow.projectDir)
+    flow.baseSha = await gitHeadSha(flow.projectDir)
+    if (!flow.baseSha) {
+      throw new Error(
+        "The project has no commit yet. The flow needs at least one commit to create the worktree. Commit the current state first.",
+      )
+    }
+
+    const worktree = await ctx.worktree.create({
+      projectID: flow.projectID,
+      name: flow.slug,
+      ...(config.worktree.directory ? { directory: config.worktree.directory } : {}),
+    })
+    flow.worktreeDir = worktree.directory
+    flow.branch = `${config.worktree.branchPrefix}${flow.slug}`
+    await gitEnsureBranch(flow.worktreeDir, flow.branch)
+
+    flow.implementerSessionID = await createWorkerSession(ctx, {
+      title: `flow:${flow.slug} implementer`,
+      agent: "implementer",
+      projectDir: flow.projectDir,
+      worktreeDir: flow.worktreeDir,
+      model: parseModelRef(config.models.implementer) ?? flow.model,
+    })
+
+    await sendUpdate(
+      ctx,
+      flow,
+      config,
+      `[flow ${flow.id}] The implementer started in ${flow.worktreeDir} on branch ${flow.branch}.`,
+    )
+
+    // ------------------------------------------------------- implement, verify
+    let prompt = buildImplementerPrompt(flow, flow.testCommand)
+    let report = ""
+    let testOutput = ""
+    let checkOutcomes: CheckOutcome[] = []
+
+    for (;;) {
+      flow.state = "implementing"
+      const implementerText = await promptAndWait(
+        ctx,
+        flow.implementerSessionID!,
+        prompt,
+        config.limits.stepTimeoutMs,
+        MARKER_REPORT,
+      )
+      report = parseReport(implementerText)
+
+      flow.state = "testing"
+      const test = await runCommand({
+        command: flow.testCommand!,
+        cwd: flow.worktreeDir!,
+        timeoutMs: config.test.timeoutMs,
+        env: {
+          ...config.test.env,
+          FLOW_BASE_SHA: flow.baseSha ?? "",
+          FLOW_WORKTREE: flow.worktreeDir ?? "",
+        },
+      })
+      testOutput = test.output
+      if (test.exitCode === 127) {
+        throw new Error(
+          `The test command "${flow.testCommand}" does not exist in this project. The orchestrator has to ask the human for the right command.`,
+        )
+      }
+      if (!test.ok) {
+        flow.fixRounds++
+        if (flow.fixRounds > config.limits.maxFixRounds) {
+          throw new Error(
+            `The test command \`${flow.testCommand}\` still fails after ${config.limits.maxFixRounds} rounds.\n\n${test.output}`,
+          )
+        }
+        await sendUpdate(
+          ctx,
+          flow,
+          config,
+          `[flow ${flow.id}] The tests fail. The findings go back to the implementer (round ${flow.fixRounds} of ${config.limits.maxFixRounds}).`,
+        )
+        prompt = buildFixPrompt(flow, { name: "test", command: flow.testCommand!, output: test.output })
+        continue
+      }
+
+      flow.state = "checking"
+      checkOutcomes = await runChecks(ctx, flow, config)
+      const blocking = checkOutcomes.filter((outcome) => !outcome.ok && outcome.severity === "error")
+      if (blocking.length > 0) {
+        flow.fixRounds++
+        if (flow.fixRounds > config.limits.maxFixRounds) {
+          throw new Error(
+            `The checks still fail after ${config.limits.maxFixRounds} rounds.\n\n${describeChecks(checkOutcomes)}`,
+          )
+        }
+        await sendUpdate(
+          ctx,
+          flow,
+          config,
+          `[flow ${flow.id}] A check failed. The findings go back to the implementer (round ${flow.fixRounds} of ${config.limits.maxFixRounds}).`,
+        )
+        prompt = buildFixPrompt(flow, {
+          name: "check",
+          command: blocking.map((outcome) => outcome.command).join(", "),
+          output: describeChecks(checkOutcomes),
+        })
+        continue
+      }
+
+      // ------------------------------------------------------------- review
+      flow.state = "reviewing"
+      if (!flow.reviewerSessionID) {
+        flow.reviewerSessionID = await createWorkerSession(ctx, {
+          title: `flow:${flow.slug} reviewer`,
+          agent: "reviewer",
+          projectDir: flow.projectDir,
+          worktreeDir: flow.worktreeDir,
+          model: parseModelRef(config.models.reviewer) ?? flow.model,
+        })
+      }
+      const diffStat = flow.baseSha ? await gitDiffStat(flow.worktreeDir, flow.baseSha) : ""
+      const reviewerText = await promptAndWait(
+        ctx,
+        flow.reviewerSessionID,
+        buildReviewerPrompt(flow, {
+          report,
+          testOutput,
+          testCommand: flow.testCommand!,
+          checks: checkOutcomes,
+          diffStat,
+          baseSha: flow.baseSha ?? "HEAD",
+        }),
+        config.limits.stepTimeoutMs,
+        MARKER_APPROVED,
+      )
+      const verdict = parseVerdict(reviewerText)
+      if (!verdict.found) {
+        throw new Error(
+          `The reviewer did not return a verdict. Its last message was:\n\n${verdict.findings.slice(0, 4000)}`,
+        )
+      }
+      if (verdict.approved) {
+        flow.state = "merging"
+        break
+      }
+
+      flow.reviewRounds++
+      if (flow.reviewRounds > config.limits.maxReviewRounds) {
+        throw new Error(
+          `The reviewer requested changes ${flow.reviewRounds} times and the limit of ${config.limits.maxReviewRounds} is reached.\n\n${verdict.findings}`,
+        )
+      }
+      await sendUpdate(
+        ctx,
+        flow,
+        config,
+        `[flow ${flow.id}] The reviewer requested changes. The findings go back to the implementer (round ${flow.reviewRounds} of ${config.limits.maxReviewRounds}).`,
+      )
+      prompt = buildReviewResponsePrompt(flow, verdict.findings)
+    }
+
+    // ---------------------------------------------------------------- merge
+    const commitMessage = `flow(${flow.slug}): ${flow.spec.title}`
+    const clean = await gitIsClean(flow.worktreeDir!)
+    if (!clean) await gitCommitAll(flow.worktreeDir!, commitMessage)
+    const headSha = await gitHeadSha(flow.worktreeDir!)
+
+    let mergeNote = "The merge was skipped."
+    if (config.merge.enabled) {
+      const projectClean = await gitIsClean(flow.projectDir)
+      if (!projectClean) {
+        mergeNote = `The merge was skipped: the checkout ${flow.projectDir} has uncommitted changes. The branch ${flow.branch} is ready to merge by hand.`
+      } else if (flow.branch && flow.baseBranch) {
+        const merge = await gitMerge(flow.projectDir, flow.branch, commitMessage)
+        if (merge.ok) {
+          mergeNote = `Merged into ${flow.baseBranch}.`
+        } else {
+          await gitMergeAbort(flow.projectDir)
+          mergeNote = `The merge failed with a conflict and was aborted. The branch ${flow.branch} still holds the work.\n\n${merge.output}`
+        }
+      }
+    } else {
+      mergeNote = `The merge is disabled in the configuration. The branch ${flow.branch} holds the work.`
+    }
+
+    if (config.merge.cleanupWorktree && mergeNote.startsWith("Merged")) {
+      try {
+        await ctx.worktree.remove({ projectID: flow.projectID, directory: flow.worktreeDir!, force: false })
+        if (config.merge.deleteBranch && flow.branch) await gitDeleteBranch(flow.projectDir, flow.branch)
+      } catch {}
+    }
+
+    flow.state = "done"
+    flow.result = mergeNote
+    const summary = [
+      `[flow ${flow.id}] The task is done.`,
+      "",
+      flowSummary(flow),
+      "",
+      `Commit: ${headSha ?? "unknown"}`,
+      `Tests: passed (\`${flow.testCommand}\`)`,
+      `Checks: ${checkOutcomes.length === 0 ? "none configured" : checkOutcomes.map((o) => `${o.name}: ${o.ok ? "passed" : "failed"}`).join(", ")}`,
+      `Review: approved`,
+      mergeNote,
+      "",
+      "Implementation report:",
+      report || "(none)",
+    ].join("\n")
+    await sendUpdate(ctx, flow, config, summary)
+  } catch (error) {
+    // A flow that was cancelled on purpose keeps that state.
+    if (flow.state === "cancelled") {
+      flow.updatedAt = Date.now()
+      return
+    }
+    flow.state = "escalated"
+    flow.error = error instanceof Error ? error.message : String(error)
+    const message = [
+      `[flow ${flow.id}] The flow needs a decision.`,
+      "",
+      flowSummary(flow),
+      "",
+      `Reason:\n${flow.error}`,
+      flow.worktreeDir ? `\nThe worktree ${flow.worktreeDir} still holds the work.` : "",
+    ].join("\n")
+    await sendUpdate(ctx, flow, config, message)
+  }
+}
+
+export { slugify }

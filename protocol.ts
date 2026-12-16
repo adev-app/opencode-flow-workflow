@@ -1,0 +1,185 @@
+import type { CheckOutcome, FlowRecord } from "./types.ts"
+
+export const MARKER_REPORT = "<!--FLOW:IMPLEMENTATION_REPORT-->"
+export const MARKER_APPROVED = "<!--FLOW:VERDICT:APPROVED-->"
+export const MARKER_CHANGES = "<!--FLOW:VERDICT:CHANGES_REQUESTED-->"
+
+function list(items: string[] | undefined, empty: string): string {
+  if (!items || items.length === 0) return empty
+  return items.map((item) => `- ${item}`).join("\n")
+}
+
+export function buildImplementerPrompt(flow: FlowRecord, testCommand: string | undefined): string {
+  const spec = flow.spec
+  return `You implement one task. Your working directory is already your isolated git worktree. Do not change directory, do not touch the parent checkout, do not touch other worktrees.
+
+# Task
+
+**Title:** ${spec.title}
+
+**Goal:**
+${spec.goal}
+
+## Acceptance criteria
+
+${list(spec.acceptanceCriteria, "- (none given)")}
+
+## Constraints
+
+${list(spec.constraints, "- (none given)")}
+
+## Out of scope
+
+${list(spec.outOfScope, "- (none given)")}
+
+${spec.notes ? `## Notes from the orchestrator\n\n${spec.notes}\n` : ""}
+## How to work
+
+1. Read the code around the area you have to change, and the project's own instructions.
+2. Load the standards skills that apply to your change with the \`skill\` tool before you write code: \`secure-coding\`, \`ux-heuristics\`, \`accessibility\`, \`react-standards\`, \`shadcn-conventions\`.
+3. Implement the change, with the tests and the documentation the task needs.
+4. Run the test command${testCommand ? `: \`${testCommand}\`` : " of the project"} and the project checks that are fast to run. The pipeline runs them again afterwards.
+5. Commit on your branch with a Conventional Commits message.
+6. End your turn with the report marker.
+
+You cannot ask questions. Where the task is ambiguous, take the conservative default, implement it, and record it under "Assumptions" in your report.
+
+Your last message must contain this marker on its own line:
+
+${MARKER_REPORT}
+
+followed by the report with the sections: Files changed, Decisions, Deviations from the task, Standards applied, Assumptions, Open issues.
+`
+}
+
+export function buildFixPrompt(flow: FlowRecord, failure: { name: string; command: string; output: string }): string {
+  const output = failure.output.trim() || "(the command produced no output at all)"
+  return `The pipeline ran \`${failure.command}\` (${failure.name}) and it failed. Here is the complete output:
+
+\`\`\`
+${output}
+\`\`\`
+
+Fix the cause, not the symptom. Go through every item in the output; a partial fix is a failed round. Do not weaken a test to make it pass, and do not disable a check.
+
+Then commit your fix with a Conventional Commits message and end your turn with the report marker and the report. The report must state, for every item in the output, what you changed and why.
+
+The marker:
+
+${MARKER_REPORT}
+`
+}
+
+export function buildReviewResponsePrompt(flow: FlowRecord, findings: string): string {
+  return `The reviewer looked at your change and requested changes. Here are the findings:
+
+${findings}
+
+Answer every single finding: either you fixed it, or you reject it with a reason. Do not silently skip a finding.
+
+Then run the test command and the checks again, commit your work with a Conventional Commits message, and end your turn with the report marker. In the report, list every finding with your answer.
+
+The marker:
+
+${MARKER_REPORT}
+`
+}
+
+export function buildReviewerPrompt(
+  flow: FlowRecord,
+  data: {
+    report: string
+    testOutput: string
+    testCommand: string
+    checks: CheckOutcome[]
+    diffStat: string
+    baseSha: string
+  },
+): string {
+  const spec = flow.spec
+  const checkLines =
+    data.checks.length === 0
+      ? "- (no checks configured)"
+      : data.checks
+          .map((c) => `- ${c.ok ? "PASS" : "FAIL"} — \`${c.name}\` (\`${c.command}\`)`)
+          .join("\n")
+  return `You review one change. Your working directory is the worktree of the change. Read only, never write.
+
+# Task
+
+**Title:** ${spec.title}
+
+**Goal:**
+${spec.goal}
+
+## Acceptance criteria
+
+${list(spec.acceptanceCriteria, "- (none given)")}
+
+## Constraints
+
+${list(spec.constraints, "- (none given)")}
+
+## Out of scope
+
+${list(spec.outOfScope, "- (none given)")}
+
+# What the implementer did
+
+${data.report || "(no report was found)"}
+
+# Test result
+
+Command: \`${data.testCommand}\`
+
+\`\`\`
+${data.testOutput || "(no output)"}
+\`\`\`
+
+# Check results
+
+${checkLines}
+
+# The diff
+
+\`\`\`
+${data.diffStat || "(no diff)"}
+\`\`\`
+
+Read the changed files in full with \`git diff ${data.baseSha}..HEAD\` and the file contents. Judge the code, not the runner.
+
+Load the standards skills that apply to this change with the \`skill\` tool, and \`code-review\` for the format of your findings.
+
+Name every acceptance criterion with its result. List findings ordered by severity, each with a real \`path:line\`.
+
+Your last message must end with exactly one of these markers on its own line:
+
+${MARKER_APPROVED}
+
+or
+
+${MARKER_CHANGES}
+`
+}
+
+export function parseReport(text: string): string {
+  if (!text) return ""
+  const index = text.indexOf(MARKER_REPORT)
+  if (index === -1) return text
+  return text.slice(index + MARKER_REPORT.length).trim()
+}
+
+export type Verdict = { approved: boolean; findings: string; found: boolean }
+
+export function parseVerdict(text: string): Verdict {
+  if (!text) return { approved: false, findings: "", found: false }
+  const approvedIndex = text.indexOf(MARKER_APPROVED)
+  const changesIndex = text.indexOf(MARKER_CHANGES)
+  if (approvedIndex !== -1 && (changesIndex === -1 || approvedIndex < changesIndex)) {
+    return { approved: true, findings: text.slice(0, approvedIndex).trim(), found: true }
+  }
+  if (changesIndex !== -1) {
+    return { approved: false, findings: text.slice(0, changesIndex).trim(), found: true }
+  }
+  return { approved: false, findings: text.trim(), found: false }
+}
