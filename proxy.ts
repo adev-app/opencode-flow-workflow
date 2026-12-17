@@ -102,6 +102,38 @@ export function normalizeHost(host: string | undefined): string {
   return colon === -1 ? value : value.slice(0, colon)
 }
 
+/**
+ * The host of an origin, without its port.
+ *
+ * The origin of a browser is a scheme, a host and a port. The origin `null`
+ * of a page that runs in a sandbox has no host at all, and neither has a
+ * value that is not an origin.
+ */
+export function hostOfOrigin(origin: string): string {
+  try {
+    return normalizeHost(new URL(origin).host)
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * May the upgrade come from this origin?
+ *
+ * The origin of the request is compared with the host of the route: a page
+ * of another site must not be able to open a socket to a preview of the
+ * machine. A request without an origin comes from a client that is not a
+ * browser, and it is allowed: a browser always sends the origin of the page
+ * that opens the socket.
+ */
+export function isOriginAllowed(origin: string | undefined, host: string): boolean {
+  const value = origin?.trim()
+  if (!value) return true
+  const originHost = hostOfOrigin(value)
+  if (!originHost) return false
+  return originHost === normalizeHost(host)
+}
+
 /** Compare two secrets without telling how much of them is equal. */
 export function secretEquals(left: string, right: string): boolean {
   const a = Buffer.from(left, "utf8")
@@ -836,6 +868,32 @@ export function webUiUpgradeHeaders(
   return headers
 }
 
+/** The names of the statuses that the proxy answers with. */
+const STATUS_TEXT: Record<number, string> = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+}
+
+/**
+ * The answer of the proxy to an upgrade that it refuses.
+ *
+ * The answer goes into the socket of the client, and the socket ends after
+ * it: the client reads the answer and the connection closes. The text says
+ * what happened and what to do, without a code and without a jargon.
+ */
+function refuseUpgrade(socket: Duplex, status: number, reason: string): void {
+  const body = `${reason}\n`
+  const lines = [
+    `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}`,
+    "Content-Type: text/plain; charset=utf-8",
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    "Connection: close",
+  ]
+  socket.end(`${lines.join("\r\n")}\r\n\r\n${body}`)
+}
+
 /** The handler of the WebSocket upgrades of the proxy. */
 export function createUpgradeHandler(
   options: ProxyOptions,
@@ -876,6 +934,19 @@ export function createUpgradeHandler(
     if (!route) {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
       socket.destroy()
+      return
+    }
+    // The origin of the upgrade is compared with the host of the route. A
+    // browser sends the origin of the page that opens the socket, and a page
+    // of another site must not be able to open a socket to a preview of the
+    // machine. The password of the proxy cannot help here: a browser sends
+    // no Authorization header on a WebSocket handshake.
+    if (!isOriginAllowed(request.headers.origin, host)) {
+      refuseUpgrade(
+        socket,
+        403,
+        "This preview does not open a WebSocket for a page of another site. Serve the page from the preview itself.",
+      )
       return
     }
     const headers: Record<string, string | string[]> = {}
