@@ -19,7 +19,12 @@ describe("the certificate authority of the machine", () => {
     })
 
     expect(authority.created.length).toBeGreaterThan(0)
-    expect(authority.names).toEqual(["*.local.test", "*.dev.local.test", "ca.local.test"])
+    expect(authority.names).toEqual([
+      "*.local.test",
+      "*.dev.local.test",
+      "ca.local.test",
+      "opencode.local.test",
+    ])
 
     const names = await runShell(
       `openssl x509 -in ${authority.paths.leafCert} -noout -ext subjectAltName`,
@@ -29,6 +34,9 @@ describe("the certificate authority of the machine", () => {
     expect(flat).toContain("DNS:*.local.test")
     expect(flat).toContain("DNS:*.dev.local.test")
     expect(flat).toContain("DNS:ca.local.test")
+    // The host of the web UI of OpenCode is covered by the certificate of
+    // the machine.
+    expect(flat).toContain("DNS:opencode.local.test")
   })
 
   it("writes the private keys with the mode 0600", async () => {

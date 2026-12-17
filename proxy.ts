@@ -3,7 +3,7 @@ import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { createServer as createHttpServer, request as httpRequest } from "node:http"
 import { createServer as createHttpsServer } from "node:https"
-import type { IncomingMessage, Server, ServerResponse } from "node:http"
+import type { ClientRequest, IncomingMessage, Server, ServerResponse } from "node:http"
 import { dirname, join } from "node:path"
 import type { Duplex } from "node:stream"
 import { fileURLToPath } from "node:url"
@@ -13,6 +13,7 @@ import { findRoute, hostForRoute, loadRoutes, matchHost, routesPath } from "./ro
 import { CA_DIR, devDomainOf, missingSetupQuestions } from "./setup.ts"
 import type { CommandRunner } from "./runner.ts"
 import type { PreviewRoute, ProxyStatus } from "./types.ts"
+import { readWebServerCredentials, webUiRouteOf, type WebUiRoute } from "./webui.ts"
 
 /**
  * The reverse proxy of the previews.
@@ -50,6 +51,13 @@ export type ProxyOptions = {
   leafKeyPath: string
   /** The seconds a preview may take before the proxy gives up. */
   upstreamTimeoutMs?: number
+  /**
+   * The web UI of OpenCode, when the machine serves it.
+   *
+   * It is a route of the proxy and not a preview: there is no container, no
+   * image and no build, and it is not in the registry of the previews.
+   */
+  webUi?: WebUiRoute
 }
 
 export type ProxyHandle = {
@@ -103,6 +111,29 @@ export function secretEquals(left: string, right: string): boolean {
 }
 
 /**
+ * The credentials of a request that carries a Basic Auth header.
+ *
+ * The header comes from the outside, so it is only read when it is a Basic
+ * header with a value that decodes.
+ */
+export function basicCredentials(
+  request: IncomingMessage,
+): { user: string; password: string } | undefined {
+  const header = request.headers.authorization
+  if (!header || !header.toLowerCase().startsWith("basic ")) return undefined
+  const encoded = header.slice(6).trim()
+  let decoded = ""
+  try {
+    decoded = Buffer.from(encoded, "base64").toString("utf8")
+  } catch {
+    return undefined
+  }
+  const separator = decoded.indexOf(":")
+  if (separator === -1) return { user: "", password: decoded }
+  return { user: decoded.slice(0, separator), password: decoded.slice(separator + 1) }
+}
+
+/**
  * Is the request allowed to pass?
  *
  * Without a password every request passes. With a password the request has
@@ -110,18 +141,33 @@ export function secretEquals(left: string, right: string): boolean {
  */
 export function isAuthorized(request: IncomingMessage, password: string | undefined): boolean {
   if (!password) return true
-  const header = request.headers.authorization
-  if (!header || !header.toLowerCase().startsWith("basic ")) return false
-  const encoded = header.slice(6).trim()
-  let decoded = ""
-  try {
-    decoded = Buffer.from(encoded, "base64").toString("utf8")
-  } catch {
-    return false
-  }
-  const separator = decoded.indexOf(":")
-  const given = separator === -1 ? decoded : decoded.slice(separator + 1)
-  return secretEquals(given, password)
+  const credentials = basicCredentials(request)
+  if (!credentials) return false
+  return secretEquals(credentials.password, password)
+}
+
+/**
+ * Is the request allowed to pass, with the user name and the password?
+ *
+ * The web UI of OpenCode asks for both of them. The name of the user is
+ * compared like the password, so that the answer of the browser is not read
+ * by the time it takes.
+ */
+export function isAuthorizedAs(
+  request: IncomingMessage,
+  user: string | undefined,
+  password: string | undefined,
+): boolean {
+  if (!password) return true
+  const credentials = basicCredentials(request)
+  if (!credentials) return false
+  if (user && !secretEquals(credentials.user, user)) return false
+  return secretEquals(credentials.password, password)
+}
+
+/** The `Authorization` header that carries the credentials. */
+export function basicAuthorization(user: string, password: string): string {
+  return `Basic ${Buffer.from(`${user}:${password}`, "utf8").toString("base64")}`
 }
 
 /**
@@ -277,6 +323,108 @@ export function proxyRequest(
     }
     response.writeHead(502, PAGE_HEADERS)
     response.end(upstreamDownPage(host, route.port, error.message))
+  })
+  request.pipe(upstream)
+}
+
+/**
+ * The headers of the request, for the web server of the machine.
+ *
+ * The `Authorization` header of the browser is replaced with the credentials
+ * of the web server when its file can be read, so that the browser is asked
+ * once and not twice. When the file cannot be read, the header of the
+ * browser goes through unchanged and the web server asks the browser for its
+ * own login.
+ */
+export function webUiHeaders(
+  request: IncomingMessage,
+  route: WebUiRoute,
+  scheme: "http" | "https",
+): Record<string, string | string[]> {
+  const headers: Record<string, string | string[]> = {}
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (value === undefined) continue
+    if (HOP_BY_HOP.has(key)) continue
+    headers[key] = value
+  }
+  const client = request.socket.remoteAddress ?? ""
+  const previous = request.headers["x-forwarded-for"]
+  headers["x-forwarded-for"] = previous ? `${previous}, ${client}` : client
+  headers["x-forwarded-proto"] = scheme
+  headers["x-forwarded-host"] = request.headers.host ?? ""
+  const credentials = readWebServerCredentials(route.envPath)
+  if (credentials) {
+    headers.authorization = basicAuthorization(credentials.user, credentials.password)
+  }
+  return headers
+}
+
+/** The page that says that the web server of the machine does not answer. */
+export function webUiDownPage(
+  host: string,
+  address: string,
+  port: number,
+  reason: string,
+): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The web UI does not answer</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 2rem; line-height: 1.5; color: #1a1a1a; background: #ffffff; }
+  main { max-width: 40rem; margin: 0 auto; }
+  h1 { font-size: 1.4rem; }
+  code { background: #f0f0f0; padding: 0.1rem 0.3rem; border-radius: 3px; }
+</style>
+</head>
+<body>
+<main>
+<h1>The web UI of OpenCode does not answer</h1>
+<p>The web server of the machine for <code>${escapeHtml(host)}</code> on <code>${escapeHtml(address)}:${escapeHtml(String(port))}</code> does not answer.</p>
+<p>Reason: ${escapeHtml(reason)}</p>
+<p>Start the web server of the machine, or check that it listens on the address and the port that are configured.</p>
+</main>
+</body>
+</html>
+`
+}
+
+/** Send the request to the web server of the machine and pass the answer back. */
+export function proxyWebUiRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  route: WebUiRoute,
+  scheme: "http" | "https",
+  host: string,
+  timeoutMs = 30_000,
+): void {
+  const upstream = httpRequest(
+    {
+      host: route.address,
+      port: route.port,
+      method: request.method,
+      path: request.url,
+      headers: webUiHeaders(request, route, scheme),
+    },
+    (upstreamResponse) => {
+      response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers)
+      upstreamResponse.pipe(response)
+    },
+  )
+  upstream.setTimeout(timeoutMs, () => {
+    upstream.destroy(
+      new Error(`The web server of the machine did not answer within ${Math.round(timeoutMs / 1000)} seconds.`),
+    )
+  })
+  upstream.on("error", (error: Error) => {
+    if (response.headersSent) {
+      response.destroy()
+      return
+    }
+    response.writeHead(502, PAGE_HEADERS)
+    response.end(webUiDownPage(host, route.address, route.port, error.message))
   })
   request.pipe(upstream)
 }
@@ -593,6 +741,22 @@ export function createRequestHandler(
       serveCaPage(request, response, options)
       return
     }
+    // The web UI of OpenCode is a route of the proxy and not a preview. It
+    // asks for its own user name and its own password before it forwards
+    // anything to the web server of the machine.
+    const webUi = options.webUi
+    if (webUi && host === webUi.host) {
+      if (!isAuthorizedAs(request, webUi.user, webUi.password)) {
+        response.writeHead(401, {
+          "WWW-Authenticate": 'Basic realm="opencode"',
+          "Content-Type": "text/plain; charset=utf-8",
+        })
+        response.end("The web UI of OpenCode asks for a user name and a password.\n")
+        return
+      }
+      proxyWebUiRequest(request, response, webUi, scheme, host, options.upstreamTimeoutMs ?? 30_000)
+      return
+    }
     const registry = loadRoutes(options.routesPath)
     const match = matchHost(host, options.domain, options.devDomain)
     const route = match ? findRoute(registry, match.project, match.kind) : undefined
@@ -605,6 +769,67 @@ export function createRequestHandler(
   }
 }
 
+/**
+ * Pass the upgrade of the client through to the upstream.
+ *
+ * The socket of the client and the socket of the upstream are bound to each
+ * other, and a closed browser never leaves the upstream with a socket.
+ */
+function pipeUpgrade(upstream: ClientRequest, socket: Duplex, head: Buffer): void {
+  upstream.on("upgrade", (upstreamResponse, upstreamSocket, upstreamHead) => {
+    const status = `HTTP/1.1 ${upstreamResponse.statusCode ?? 101} ${upstreamResponse.statusMessage ?? "Switching Protocols"}`
+    const raw = upstreamResponse.rawHeaders
+    const lines: string[] = []
+    for (let index = 0; index < raw.length; index += 2) {
+      lines.push(`${raw[index]}: ${raw[index + 1] ?? ""}`)
+    }
+    socket.write(`${status}\r\n${lines.join("\r\n")}\r\n\r\n`)
+    if (upstreamHead && upstreamHead.length > 0) upstreamSocket.unshift(upstreamHead)
+    upstreamSocket.pipe(socket).pipe(upstreamSocket)
+    // A closed browser must not leave the preview server with a socket.
+    socket.on("close", () => upstreamSocket.destroy())
+  })
+  upstream.on("response", (upstreamResponse) => {
+    const status = `HTTP/1.1 ${upstreamResponse.statusCode ?? 502} ${upstreamResponse.statusMessage ?? "Bad Gateway"}`
+    socket.write(`${status}\r\nConnection: close\r\n\r\n`)
+    upstreamResponse.pipe(socket)
+    socket.end()
+  })
+  upstream.on("error", () => {
+    socket.destroy()
+  })
+  if (head && head.length > 0) upstream.write(head)
+  upstream.end()
+}
+
+/**
+ * The headers of an upgrade, for the web server of the machine.
+ *
+ * The headers of an upgrade are not the headers of a request: the ones of
+ * the connection stay, so that the upgrade itself works.
+ */
+export function webUiUpgradeHeaders(
+  request: IncomingMessage,
+  route: WebUiRoute,
+  scheme: "http" | "https",
+): Record<string, string | string[]> {
+  const headers: Record<string, string | string[]> = {}
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (value === undefined) continue
+    headers[key] = value
+  }
+  headers["x-forwarded-proto"] = scheme
+  headers["x-forwarded-host"] = request.headers.host ?? ""
+  const client = request.socket.remoteAddress ?? ""
+  const previous = request.headers["x-forwarded-for"]
+  headers["x-forwarded-for"] = previous ? `${previous}, ${client}` : client
+  const credentials = readWebServerCredentials(route.envPath)
+  if (credentials) {
+    headers.authorization = basicAuthorization(credentials.user, credentials.password)
+  }
+  return headers
+}
+
 /** The handler of the WebSocket upgrades of the proxy. */
 export function createUpgradeHandler(
   options: ProxyOptions,
@@ -612,6 +837,25 @@ export function createUpgradeHandler(
 ): (request: IncomingMessage, socket: Duplex, head: Buffer) => void {
   return (request, socket, head) => {
     const host = normalizeHost(request.headers.host)
+    const webUi = options.webUi
+    if (webUi && host === webUi.host) {
+      if (!isAuthorizedAs(request, webUi.user, webUi.password)) {
+        socket.write(
+          'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="opencode"\r\nConnection: close\r\n\r\n',
+        )
+        socket.destroy()
+        return
+      }
+      const upstream = httpRequest({
+        host: webUi.address,
+        port: webUi.port,
+        method: request.method,
+        path: request.url,
+        headers: webUiUpgradeHeaders(request, webUi, scheme),
+      })
+      pipeUpgrade(upstream, socket, head)
+      return
+    }
     const registry = loadRoutes(options.routesPath)
     const match = matchHost(host, options.domain, options.devDomain)
     const route = match ? findRoute(registry, match.project, match.kind) : undefined
@@ -639,30 +883,7 @@ export function createUpgradeHandler(
       path: request.url,
       headers,
     })
-    upstream.on("upgrade", (upstreamResponse, upstreamSocket, upstreamHead) => {
-      const status = `HTTP/1.1 ${upstreamResponse.statusCode ?? 101} ${upstreamResponse.statusMessage ?? "Switching Protocols"}`
-      const raw = upstreamResponse.rawHeaders
-      const lines: string[] = []
-      for (let index = 0; index < raw.length; index += 2) {
-        lines.push(`${raw[index]}: ${raw[index + 1] ?? ""}`)
-      }
-      socket.write(`${status}\r\n${lines.join("\r\n")}\r\n\r\n`)
-      if (upstreamHead && upstreamHead.length > 0) upstreamSocket.unshift(upstreamHead)
-      upstreamSocket.pipe(socket).pipe(upstreamSocket)
-      // A closed browser must not leave the preview server with a socket.
-      socket.on("close", () => upstreamSocket.destroy())
-    })
-    upstream.on("response", (upstreamResponse) => {
-      const status = `HTTP/1.1 ${upstreamResponse.statusCode ?? 502} ${upstreamResponse.statusMessage ?? "Bad Gateway"}`
-      socket.write(`${status}\r\nConnection: close\r\n\r\n`)
-      upstreamResponse.pipe(socket)
-      socket.end()
-    })
-    upstream.on("error", () => {
-      socket.destroy()
-    })
-    if (head && head.length > 0) upstream.write(head)
-    upstream.end()
+    pipeUpgrade(upstream, socket, head)
   }
 }
 
@@ -743,6 +964,20 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
   const status: ProxyStatus = { running: false, fallback: false, errors: [], notes: [] }
   const servers: ProxyServer[] = []
   const upgrades = new Set<Duplex>()
+
+  // The web UI of OpenCode is a route of the proxy. The status names it with
+  // its host and the address and the port of the web server of the machine.
+  if (options.webUi) {
+    const credentials = readWebServerCredentials(options.webUi.envPath)
+    status.notes.push(
+      `The web UI of OpenCode is served under ${options.webUi.host}. The web server of the machine listens on ${options.webUi.address}:${options.webUi.port}.`,
+    )
+    status.notes.push(
+      credentials
+        ? "The proxy replaces the credentials of the browser with the ones of the web server, so that the browser is asked once and not twice."
+        : `The file ${options.webUi.envPath} could not be read: the web server of the machine asks the browser for its own login.`,
+    )
+  }
 
   const httpServer = createHttpServer(createRequestHandler(options, "http"))
   trackUpgrades(httpServer, createUpgradeHandler(options, "http"), upgrades)
@@ -861,6 +1096,7 @@ export async function startMachineProxy(options: {
       reason: `The certificate of the machine could not be prepared: ${error instanceof Error ? error.message : String(error)}`,
     }
   }
+  const webUi = webUiRouteOf(setup, domain)
   const handle = await startProxy({
     domain,
     devDomain,
@@ -873,6 +1109,7 @@ export async function startMachineProxy(options: {
     caCertPath: join(stateDir, CA_DIR, "ca.crt"),
     leafCertPath: join(stateDir, CA_DIR, "leaf.crt"),
     leafKeyPath: join(stateDir, CA_DIR, "leaf.key"),
+    ...(webUi ? { webUi } : {}),
   })
   return { handle, status: handle.status }
 }

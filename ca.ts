@@ -56,9 +56,15 @@ export type TrustResult = {
 const ROOT_DAYS = 3650
 const LEAF_DAYS = 825
 
-/** The names the leaf certificate of the machine covers. */
+/**
+ * The names the leaf certificate of the machine covers.
+ *
+ * The wildcard of the domain covers the host of the web UI of OpenCode,
+ * `opencode.<domain>`, and the name is there as well, so that the
+ * certificate says it.
+ */
 export function certificateNames(domain: string, devDomain: string): string[] {
-  return [`*.${domain}`, `*.${devDomain}`, `ca.${domain}`]
+  return [`*.${domain}`, `*.${devDomain}`, `ca.${domain}`, `opencode.${domain}`]
 }
 
 /** The openssl configuration of the leaf certificate. */

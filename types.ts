@@ -89,6 +89,16 @@ export type SetupConfig = {
   fallbackHttpPort?: number
   /** The password of the proxy. Without it the proxy is open. */
   proxyPassword?: string
+  /** The host of the web UI of OpenCode. It is `opencode.<domain>` by default. */
+  webUiHost?: string
+  /** The user name that the proxy asks for on the host of the web UI. */
+  webUiUser?: string
+  /** The password that the proxy asks for on the host of the web UI. */
+  webUiPassword?: string
+  /** The address of the web server of the machine. */
+  webUiAddress?: string
+  /** The port of the web server of the machine. */
+  webUiPort?: number
   /** The Docker network of the previews. */
   dockerNetwork?: string
   /** The account of GitHub that the token of the machine belongs to. */

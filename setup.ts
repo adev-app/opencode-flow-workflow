@@ -6,6 +6,7 @@ import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./co
 import { checkLocalDns } from "./dns.ts"
 import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
 import type { SetupConfig, SetupOutcome, SetupQuestion, SetupReport } from "./types.ts"
+import { readWebServerCredentials, webUiRouteOf } from "./webui.ts"
 
 /**
  * The setup of the machine.
@@ -52,6 +53,13 @@ export type SetupOptions = {
    * for it comes in.
    */
   overwrite?: string[]
+  /**
+   * The keys that the human asked to remove.
+   *
+   * The settings of the web UI of OpenCode go away when the human says
+   * that the web UI is not served.
+   */
+  remove?: string[]
   /** The function that asks the DNS server. The tests replace it. */
   resolveDns?: (server: string, name: string) => Promise<string[]>
   /** The addresses of the machine. They are found when they are not given. */
@@ -122,28 +130,92 @@ export const CA_DIR = "ca"
 
 // ---------------------------------------------------------------- validation
 
-/** A domain of the machine: at least two parts, letters, digits and hyphens. */
-export function validateDomain(input: string): Validation<string> {
+/** A hostname of the machine: at least two parts, letters, digits and hyphens. */
+function validateHostname(input: string, label: string, example: string): Validation<string> {
   const value = input.trim().toLowerCase()
   if (!value) {
-    return { ok: false, reason: "The domain is empty. It looks like local.test." }
+    return { ok: false, reason: `The ${label} is empty. It looks like ${example}.` }
   }
   if (value.length > 253) {
-    return { ok: false, reason: "The domain is longer than 253 characters." }
+    return { ok: false, reason: `The ${label} is longer than 253 characters.` }
   }
-  const labels = value.split(".")
-  if (labels.length < 2) {
-    return { ok: false, reason: "The domain needs at least two parts, for example local.test." }
+  const parts = value.split(".")
+  if (parts.length < 2) {
+    return { ok: false, reason: `The ${label} needs at least two parts, for example ${example}.` }
   }
-  for (const label of labels) {
-    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label)) {
+  for (const part of parts) {
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(part)) {
       return {
         ok: false,
-        reason: `The part "${label}" may only hold letters, digits and hyphens, and it may not start or end with a hyphen.`,
+        reason: `The part "${part}" may only hold letters, digits and hyphens, and it may not start or end with a hyphen.`,
       }
     }
-    if (label.length > 63) {
-      return { ok: false, reason: `The part "${label}" is longer than 63 characters.` }
+    if (part.length > 63) {
+      return { ok: false, reason: `The part "${part}" is longer than 63 characters.` }
+    }
+  }
+  return { ok: true, value }
+}
+
+/** A domain of the machine: at least two parts, letters, digits and hyphens. */
+export function validateDomain(input: string): Validation<string> {
+  return validateHostname(input, "domain", "local.test")
+}
+
+/** A host of the machine, for example `opencode.local.test`. */
+export function validateHost(input: string): Validation<string> {
+  return validateHostname(input, "host", "opencode.local.test")
+}
+
+/**
+ * The user name of the web UI.
+ *
+ * The credentials of Basic Auth are separated by a colon, so the user name
+ * may not hold one.
+ */
+export function validateUserName(input: string): Validation<string> {
+  const value = input.trim()
+  if (!value) {
+    return { ok: false, reason: "The user name is empty." }
+  }
+  if (value.length > 64) {
+    return { ok: false, reason: "The user name is longer than 64 characters." }
+  }
+  if (value.includes(":")) {
+    return {
+      ok: false,
+      reason:
+        "The user name may not hold a colon: the user name and the password of Basic Auth are separated by one.",
+    }
+  }
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    return { ok: false, reason: "The user name may not hold a control character." }
+  }
+  return { ok: true, value }
+}
+
+/** The address of the web server of the machine: an IP address or a host name. */
+export function validateAddress(input: string): Validation<string> {
+  const value = input.trim()
+  if (!value) {
+    return {
+      ok: false,
+      reason: "The address of the web server is empty. It looks like 10.10.10.27.",
+    }
+  }
+  if (isIPv4(value) || isIPv6(value)) return { ok: true, value }
+  if (!/^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(value)) {
+    return {
+      ok: false,
+      reason:
+        "The address of the web server needs to be an IP address or a host name, for example 10.10.10.27.",
+    }
+  }
+  if (value.split(".").some((part) => !part)) {
+    return {
+      ok: false,
+      reason:
+        "The address of the web server needs to be an IP address or a host name, for example 10.10.10.27.",
     }
   }
   return { ok: true, value }
@@ -285,8 +357,13 @@ export function validatePort(input: string | number): Validation<number> {
   return { ok: true, value }
 }
 
-/** The password of the proxy. An empty answer means that there is none. */
-export function validatePassword(input: string): Validation<string> {
+/**
+ * The password of the proxy. An empty answer means that there is none.
+ *
+ * The label is the name of the secret, so that the reason names the one
+ * that was asked for.
+ */
+export function validatePassword(input: string, label = "The password of the proxy"): Validation<string> {
   const value = input
   if (!value.trim()) {
     return { ok: true, value: "" }
@@ -294,7 +371,7 @@ export function validatePassword(input: string): Validation<string> {
   if (value.trim().length < 8) {
     return {
       ok: false,
-      reason: "The password of the proxy needs at least 8 characters.",
+      reason: `${label} needs at least 8 characters.`,
     }
   }
   return { ok: true, value }
@@ -386,6 +463,46 @@ export function validateAnswers(raw: Record<string, unknown>): {
     }
   }
 
+  // The web UI of OpenCode. It is a service of the machine, not a preview.
+  const webUiHost = text("webUiHost")
+  if (webUiHost !== undefined && webUiHost.trim()) {
+    const result = validateHost(webUiHost)
+    if (result.ok) values.webUiHost = result.value
+    else questions.push({ ...question("webUiHost"), reason: result.reason })
+  }
+
+  const webUiUser = text("webUiUser")
+  if (webUiUser !== undefined && webUiUser.trim()) {
+    const result = validateUserName(webUiUser)
+    if (result.ok) values.webUiUser = result.value
+    else questions.push({ ...question("webUiUser"), reason: result.reason })
+  }
+
+  const webUiPassword = raw.webUiPassword
+  if (webUiPassword !== undefined && webUiPassword !== null) {
+    const value = typeof webUiPassword === "string" ? webUiPassword : String(webUiPassword)
+    const result = validatePassword(value, "The password of the web UI of OpenCode")
+    if (result.ok) {
+      if (result.value) values.webUiPassword = result.value
+    } else {
+      questions.push({ ...question("webUiPassword"), reason: result.reason })
+    }
+  }
+
+  const webUiAddress = text("webUiAddress")
+  if (webUiAddress !== undefined && webUiAddress.trim()) {
+    const result = validateAddress(webUiAddress)
+    if (result.ok) values.webUiAddress = result.value
+    else questions.push({ ...question("webUiAddress"), reason: result.reason })
+  }
+
+  const webUiPort = text("webUiPort")
+  if (webUiPort !== undefined && webUiPort.trim()) {
+    const result = validatePort(webUiPort)
+    if (result.ok) values.webUiPort = result.value
+    else questions.push({ ...question("webUiPort"), reason: result.reason })
+  }
+
   // The account and the organization of GitHub. The token itself never comes
   // through the configuration: it lives in the file of the GitHub CLI.
   for (const key of ["githubAccount", "githubOrganization"] as const) {
@@ -417,6 +534,8 @@ export type SetupMerge = {
   changed: string[]
   /** The keys that the human had already set and that stay as they are. */
   kept: string[]
+  /** The keys that the human asked to remove. */
+  removed: string[]
 }
 
 /**
@@ -428,17 +547,21 @@ export type SetupMerge = {
  * A key that is named in `overwrite` is the one the human asked to change.
  * The answer still has to be different, so that a setup that runs twice with
  * the same answers changes nothing.
+ *
+ * A key that is named in `remove` goes away: the human asked for it to be
+ * gone, for example the settings of the web UI when it is not served.
  */
 export function mergeSetupAnswers(
   file: unknown,
   answers: SetupAnswers,
-  options: { overwrite?: string[] } = {},
+  options: { overwrite?: string[]; remove?: string[] } = {},
 ): SetupMerge {
   const base = { ...asRecord(file) }
   const existing = { ...asRecord(base.setup) }
   const setup: Record<string, unknown> = { ...existing }
   const changed: string[] = []
   const kept: string[] = []
+  const removed: string[] = []
   const overwrite = new Set(options.overwrite ?? [])
 
   for (const [key, value] of Object.entries(answers)) {
@@ -455,12 +578,23 @@ export function mergeSetupAnswers(
     changed.push(key)
   }
 
+  // A key that the human asked to take away goes away, whatever the answers
+  // say: the human said that it is not there any more.
+  for (const key of options.remove ?? []) {
+    if (!(key in setup)) continue
+    delete setup[key]
+    removed.push(key)
+    const keptIndex = kept.indexOf(key)
+    if (keptIndex !== -1) kept.splice(keptIndex, 1)
+  }
+
   base.setup = setup
   return {
     file: base,
     setup: setup as SetupConfig,
     changed,
     kept,
+    removed,
   }
 }
 
@@ -469,14 +603,20 @@ export function mergeSetupAnswers(
  *
  * The old file is kept as a backup, and the new file replaces it in one
  * step, so that a reader never sees half of it.
+ *
+ * A file that holds a password keeps the mode 0600: the password of the
+ * proxy and the password of the web UI of OpenCode are secrets of the
+ * machine.
  */
 export function writeMachineConfig(
   path: string,
   file: Record<string, unknown>,
 ): { backup?: string; mode: number } {
   const existingMode = existsSync(path) ? statSync(path).mode & 0o777 : undefined
-  const hasPassword = typeof asRecord(file.setup).proxyPassword === "string"
-  const mode = existingMode ?? (hasPassword ? 0o600 : 0o644)
+  const setup = asRecord(file.setup)
+  const hasPassword =
+    typeof setup.proxyPassword === "string" || typeof setup.webUiPassword === "string"
+  const mode = hasPassword ? 0o600 : (existingMode ?? 0o644)
   mkdirSync(dirname(path), { recursive: true })
   let backup: string | undefined
   if (existsSync(path)) {
@@ -644,6 +784,62 @@ function outcome(action: string, ok: boolean, detail: string): SetupOutcome {
   return { action, ok, detail }
 }
 
+/**
+ * What the setup did with the web UI of OpenCode.
+ *
+ * The web UI is a route of the proxy and not a preview: no container, no
+ * image and no build. The proxy asks for the user name and the password of
+ * the web UI before it forwards anything to the web server of the machine.
+ */
+export function webUiOutcomes(
+  setup: SetupConfig,
+  domain: string,
+  removed: string[] = [],
+): { done: SetupOutcome[]; skipped: SetupOutcome[] } {
+  const route = webUiRouteOf(setup, domain)
+  if (!route) {
+    if (removed.some((key) => key.startsWith("webUi"))) {
+      return {
+        done: [
+          outcome(
+            "web UI",
+            true,
+            "The web UI of OpenCode is not served any more. Its settings were removed from the configuration of the machine.",
+          ),
+        ],
+        skipped: [],
+      }
+    }
+    return {
+      done: [],
+      skipped: [
+        outcome(
+          "web UI",
+          true,
+          "The web UI of OpenCode is not served. There is no password for it in the configuration of the machine.",
+        ),
+      ],
+    }
+  }
+  const credentials = readWebServerCredentials(route.envPath)
+  return {
+    done: [
+      outcome(
+        "web UI",
+        true,
+        [
+          `The web UI of OpenCode is served under ${route.host}.`,
+          `The proxy asks for the user name and the password of the web UI before it forwards anything to the web server of the machine (${route.address}:${route.port}).`,
+          credentials
+            ? "The proxy replaces the credentials of the browser with the ones of the web server, so that the browser is asked once and not twice."
+            : `The file ${route.envPath} could not be read: the web server of the machine asks the browser for its own login.`,
+        ].join(" "),
+      ),
+    ],
+    skipped: [],
+  }
+}
+
 /** The report of the setup, in words for the human. */
 export function formatSetupReport(report: SetupReport): string {
   const lines: string[] = []
@@ -727,9 +923,10 @@ export async function runMachineSetup(
   const file = readJsonFile(configPath)
   const merge = mergeSetupAnswers(file, validation.values, {
     ...(options.overwrite ? { overwrite: options.overwrite } : {}),
+    ...(options.remove ? { remove: options.remove } : {}),
   })
   report.setup = merge.setup
-  if (merge.changed.length === 0) {
+  if (merge.changed.length === 0 && merge.removed.length === 0) {
     const kept = merge.kept.length > 0 ? ` (${merge.kept.join(", ")})` : ""
     report.skipped.push(
       outcome("configuration", true, `The settings of the machine are already there${kept}.`),
@@ -754,6 +951,7 @@ export async function runMachineSetup(
           written.backup ? `The old file was kept as ${written.backup}.` : "",
           `Set: ${merge.changed.join(", ")}.`,
           merge.kept.length > 0 ? `Kept as they are: ${merge.kept.join(", ")}.` : "",
+          merge.removed.length > 0 ? `Removed: ${merge.removed.join(", ")}.` : "",
         ]
           .filter((line) => line.length > 0)
           .join(" "),
@@ -770,6 +968,12 @@ export async function runMachineSetup(
     report.questions = missingSetupQuestions(merge.setup)
     return report
   }
+
+  // 2b. The web UI of OpenCode. It is a route of the proxy, not a preview:
+  // no container, no image and no build.
+  const webUi = webUiOutcomes(merge.setup, domain, merge.removed)
+  report.done.push(...webUi.done)
+  report.skipped.push(...webUi.skipped)
 
   // 3. The certificate authority of the machine.
   try {

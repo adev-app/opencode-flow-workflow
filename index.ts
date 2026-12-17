@@ -27,6 +27,7 @@ import {
   type SetupAnswers,
 } from "./setup.ts"
 import type { Ctx, FlowLimits, FlowRecord, FlowSpec, PreviewRoute, ProxyStatus, RouteKind } from "./types.ts"
+import { WEB_UI_KEYS, webUiRouteOf } from "./webui.ts"
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 
@@ -180,6 +181,16 @@ function setupAnswersFromInput(values: Record<string, unknown>): SetupAnswers {
   if (httpPort !== undefined) answers.httpPort = Number(httpPort)
   const proxyPassword = text("proxyPassword")
   if (proxyPassword !== undefined) answers.proxyPassword = proxyPassword
+  const webUiHost = text("webUiHost")
+  if (webUiHost !== undefined) answers.webUiHost = webUiHost
+  const webUiUser = text("webUiUser")
+  if (webUiUser !== undefined) answers.webUiUser = webUiUser
+  const webUiPassword = text("webUiPassword")
+  if (webUiPassword !== undefined) answers.webUiPassword = webUiPassword
+  const webUiAddress = text("webUiAddress")
+  if (webUiAddress !== undefined) answers.webUiAddress = webUiAddress
+  const webUiPort = text("webUiPort")
+  if (webUiPort !== undefined) answers.webUiPort = Number(webUiPort)
   return answers
 }
 
@@ -564,6 +575,31 @@ export function addTools(ctx: Ctx): (editor: any) => void {
             type: "string",
             description: "The password of the proxy. Without it the proxy is open",
           },
+          serveWebUi: {
+            type: "boolean",
+            description:
+              "Serve the web UI of OpenCode under opencode.<domain>. False removes its settings from the configuration of the machine",
+          },
+          webUiHost: {
+            type: "string",
+            description: "The host of the web UI of OpenCode, for example opencode.local.test",
+          },
+          webUiUser: {
+            type: "string",
+            description: "The user name that the proxy asks for on the host of the web UI",
+          },
+          webUiPassword: {
+            type: "string",
+            description: "The password that the proxy asks for on the host of the web UI",
+          },
+          webUiAddress: {
+            type: "string",
+            description: "The address of the web server of the machine, 10.10.10.27 by default",
+          },
+          webUiPort: {
+            type: "number",
+            description: "The port of the web server of the machine, 9999 by default",
+          },
           installTrustStore: {
             type: "boolean",
             description:
@@ -597,12 +633,22 @@ export function addTools(ctx: Ctx): (editor: any) => void {
           // An answer that is different from the one that is already there is
           // a change the human asked for. A key is never overwritten silently.
           overwrite: Object.keys(answers),
+          // The human says that the web UI is not served: its settings go away.
+          ...(values.serveWebUi === false ? { remove: [...WEB_UI_KEYS] } : {}),
         })
         const lines = [formatSetupReport(report)]
         const setup = loadMachineConfig().setup
         if (setup.domain) {
           lines.push(
             `The previews of the machine are served under <project>.${setup.domain} and <project>.${devDomainOf(setup.domain, setup.devDomain)}.`,
+          )
+        }
+        // The route of the web UI of OpenCode, with its host and the address
+        // and the port of the web server of the machine.
+        const webUi = setup.domain ? webUiRouteOf(setup, setup.domain) : undefined
+        if (webUi) {
+          lines.push(
+            `The web UI of OpenCode is served under ${webUi.host}. The web server of the machine listens on ${webUi.address}:${webUi.port}.`,
           )
         }
         // The proxy of the machine starts as soon as the setup is complete.
