@@ -40,6 +40,13 @@ export type WizardOptions = {
   runner?: CommandRunner
   /** The function that asks the DNS server. The tests replace it. */
   resolveDns?: (server: string, name: string) => Promise<string[]>
+  /**
+   * The DNS server that the machine uses, when it can be read.
+   *
+   * The wizard proposes it, and it never writes it without a confirmation.
+   * The tests replace it.
+   */
+  detectDns?: () => string | undefined
   /** The addresses of the machine. They are found when they are not given. */
   machineIps?: string[]
   /**
@@ -119,6 +126,62 @@ export async function askYesNo(reader: Reader, output: NodeJS.WritableStream, qu
   }
 }
 
+/**
+ * The IP of the DNS server, when the human gives one.
+ *
+ * An empty answer changes nothing: the DNS server of the machine stays as
+ * it is. A required answer is asked again, because the previews are only
+ * reachable by their name when the machine has one.
+ */
+export async function askDnsAddress(
+  reader: Reader,
+  output: NodeJS.WritableStream,
+  required: boolean,
+): Promise<string | undefined> {
+  const question = SETUP_QUESTIONS[1]!
+  for (;;) {
+    output.write(`${question.question} (for example ${question.example}): `)
+    const answer = (await reader.next()).trim()
+    if (!answer) {
+      if (!required) {
+        output.write("\nThe DNS server of the machine is not changed.\n")
+        return undefined
+      }
+      output.write(`\nThe answer is needed. ${question.question}, for example ${question.example}.\n`)
+      continue
+    }
+    const result = validateDnsIp(answer)
+    if (result.ok) return result.value
+    output.write(`\n${result.reason}\n`)
+  }
+}
+
+/**
+ * The DNS server of the machine, with a confirmation.
+ *
+ * The wizard may propose the DNS server that it found in the resolver of
+ * the machine, but it never writes a value that the human did not confirm:
+ * only a confirmation or another address is stored.
+ */
+export async function askDnsServer(
+  reader: Reader,
+  output: NodeJS.WritableStream,
+  options: { current?: string; detected?: string },
+): Promise<string | undefined> {
+  const proposal = options.current ?? options.detected
+  if (!proposal) return askDnsAddress(reader, output, true)
+
+  const question = options.current
+    ? `The DNS server of the machine is ${options.current}. Is it the right one?`
+    : `The wizard found the DNS server ${options.detected} in the resolver of the machine. Is it the right one?`
+  const confirmed = await askYesNo(reader, output, question)
+  output.write("\n")
+  if (confirmed) return proposal
+  // The human says that it is not the right one: the answer is another
+  // address, or nothing at all.
+  return askDnsAddress(reader, output, false)
+}
+
 /** The settings of the machine that are already there. */
 export function currentSetup(configPath: string): SetupConfig {
   return asRecord(asRecord(readJsonFile(configPath)).setup) as SetupConfig
@@ -168,8 +231,14 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     const domain = await askValidated(reader, output, SETUP_QUESTIONS[0]!, setup.domain, validateDomain)
     if (domain) answers.domain = domain
 
-    const dnsDefault = setup.dnsIp ?? detectDnsServer() ?? "127.0.0.1"
-    const dnsIp = await askValidated(reader, output, SETUP_QUESTIONS[1]!, dnsDefault, validateDnsIp)
+    // The DNS server that the machine uses. The wizard only proposes it: the
+    // human has to confirm it before it is written.
+    const detected = options.detectDns ? options.detectDns() : detectDnsServer()
+    const dnsDefault = setup.dnsIp ?? detected
+    const dnsIp = await askDnsServer(reader, output, {
+      ...(setup.dnsIp ? { current: setup.dnsIp } : {}),
+      ...(dnsDefault ? { detected: dnsDefault } : {}),
+    })
     if (dnsIp) answers.dnsIp = dnsIp
 
     const rootDefault = proposeProjectsRoot({ current: setup.projectsRoot })
@@ -214,7 +283,7 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
 
     output.write("\nThese are the settings of the machine:\n")
     output.write(`  domain:        ${answers.domain ?? setup.domain ?? "(unchanged)"}\n`)
-    output.write(`  dns server:    ${answers.dnsIp ?? setup.dnsIp ?? "(unchanged)"}\n`)
+    output.write(`  dns server:    ${answers.dnsIp ?? setup.dnsIp ?? "(not set)"}\n`)
     output.write(`  projects:      ${answers.projectsRoot ?? setup.projectsRoot ?? "(unchanged)"}\n`)
     output.write(`  https port:    ${answers.httpsPort ?? setup.httpsPort ?? 443}\n`)
     output.write(`  http port:     ${answers.httpPort ?? setup.httpPort ?? 80}\n`)

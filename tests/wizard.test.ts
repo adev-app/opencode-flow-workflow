@@ -66,6 +66,7 @@ describe("the guided setup of the machine", () => {
       stateDir,
       runner: withoutDocker,
       resolveDns,
+      detectDns: () => undefined,
       machineIps: ["10.10.10.20"],
       startProxy,
     })
@@ -89,7 +90,18 @@ describe("the guided setup of the machine", () => {
 
   it("asks again when an answer is not accepted", async () => {
     const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
-    const answers = ["not a domain", "local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
+    const answers = [
+      "not a domain",
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
     const input = Readable.from(answers.map((answer) => `${answer}\n`))
     const { stream, text } = sink()
 
@@ -100,6 +112,7 @@ describe("the guided setup of the machine", () => {
       stateDir: join(directory, "state"),
       runner: withoutDocker,
       resolveDns,
+      detectDns: () => undefined,
       machineIps: ["10.10.10.20"],
       startProxy,
     })
@@ -117,8 +130,11 @@ describe("the guided setup of the machine", () => {
     const configPath = join(directory, "flow.json")
     const stateDir = join(directory, "state")
 
+    // The first run has no DNS server yet: the wizard asks for the address.
+    // The second one has one: the wizard asks whether it is the right one.
     const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
-    for (const answers of [first, first]) {
+    const second = ["", "y", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
+    for (const answers of [first, second]) {
       const input = Readable.from(answers.map((answer) => `${answer}\n`))
       const { stream } = sink()
       await runWizard({
@@ -127,7 +143,8 @@ describe("the guided setup of the machine", () => {
         configPath,
         stateDir,
         runner: withoutDocker,
-      resolveDns,
+        resolveDns,
+        detectDns: () => undefined,
         machineIps: ["10.10.10.20"],
         startProxy,
       })
@@ -147,7 +164,17 @@ describe("the guided setup of the machine", () => {
       JSON.stringify({ setup: { domain: "old.test", dnsIp: "127.0.0.1", projectsRoot: "/tmp" } }, null, 2),
     )
 
-    const answers = ["new.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
+    const answers = [
+      "new.test",
+      "y",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
     const input = Readable.from(answers.map((answer) => `${answer}\n`))
     const { stream } = sink()
 
@@ -158,6 +185,7 @@ describe("the guided setup of the machine", () => {
       stateDir,
       runner: withoutDocker,
       resolveDns,
+      detectDns: () => undefined,
       machineIps: ["10.10.10.20"],
       startProxy,
     })
@@ -182,6 +210,7 @@ describe("the guided setup of the machine", () => {
     const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
     const answers = [
       "local.test",
+      "n",
       "10.10.10.11",
       join(directory, "projects"),
       "443",
@@ -203,6 +232,7 @@ describe("the guided setup of the machine", () => {
       resolveDns: async () => {
         throw new Error("The name does not exist.")
       },
+      detectDns: () => "127.0.0.1",
       machineIps: ["10.10.10.20"],
       startProxy,
     })
@@ -211,5 +241,151 @@ describe("the guided setup of the machine", () => {
     expect(dns).toBeTruthy()
     expect(dns?.detail).toContain("*.local.test")
     expect(dns?.detail).toContain("10.10.10.20")
+  })
+})
+
+describe("the DNS server of the machine", () => {
+  it("proposes the DNS server that it found and asks whether it is the right one", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      "local.test",
+      "y",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      runner: withoutDocker,
+      resolveDns,
+      detectDns: () => "10.10.10.11",
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("10.10.10.11")
+    expect(text()).toContain("Is it the right one?")
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as { setup: { dnsIp?: string } }
+    expect(config.setup.dnsIp).toBe("10.10.10.11")
+  })
+
+  it("writes nothing when the human does not confirm the DNS server", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      "local.test",
+      "n",
+      "",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      runner: withoutDocker,
+      resolveDns,
+      detectDns: () => "10.10.10.11",
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("The DNS server of the machine is not changed.")
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as { setup: { dnsIp?: string } }
+    // A value that the human never confirmed is never written.
+    expect(config.setup.dnsIp).toBeUndefined()
+  })
+
+  it("writes the other address that the human gives", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      "local.test",
+      "n",
+      "10.10.10.99",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      runner: withoutDocker,
+      resolveDns,
+      detectDns: () => "10.10.10.11",
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as { setup: { dnsIp?: string } }
+    expect(config.setup.dnsIp).toBe("10.10.10.99")
+  })
+
+  it("keeps the DNS server that is already there", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    writeFileSync(
+      configPath,
+      JSON.stringify({ setup: { domain: "local.test", dnsIp: "10.10.10.11", projectsRoot: "/tmp" } }, null, 2),
+    )
+    const answers = [
+      "",
+      "y",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      runner: withoutDocker,
+      resolveDns,
+      detectDns: () => "127.0.0.1",
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as { setup: { dnsIp?: string } }
+    expect(config.setup.dnsIp).toBe("10.10.10.11")
   })
 })
