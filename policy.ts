@@ -3,37 +3,33 @@
 // The categories are a rule of the machine and not a wish of a project: the
 // machine names the categories that every project of the machine has to test,
 // and the plugin appends the criterion of the categories to the spec of a
-// task whose project has more than the category `unit`.
+// task.
 //
 // The criterion stands in the prompt of the implementer and on the checklist
 // of the reviewer, and a change whose categories do not run against the
 // preview of the worktree is not merged.
+//
+// A machine that requires no category at all has no rule of the categories:
+// no criterion, no verdict per category and no block.
 
 import type { FlowSpec, TestCommand, TestOutcome } from "./types.ts"
-
-/** The category of the tests that do not need a server. */
-export const UNIT_CATEGORY = "unit"
 
 /**
  * The criterion that the plugin appends to the spec of a task.
  *
- * It names the three things that every category of a project has to do: the
- * tests exist, they run against the preview of the worktree, and they check
- * the behaviour of the project.
+ * It names the categories that the machine requires, and the ones that the
+ * project does not have yet: they are built. The three things that every
+ * category of a project has to do are in it: the tests exist, they run
+ * against the preview of the worktree, and they check the behaviour of the
+ * project.
  */
-export function testCategoryCriterion(categories: TestCommand[]): string {
-  const names = categories.map((category) => category.name).join(", ")
-  return `The tests of every category of the project (${names}) exist, run against the preview of the worktree (the local domain of the machine, the URL in FLOW_DEV_URL) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts.`
-}
-
-/**
- * Does the project have more than the category `unit`?
- *
- * A project with only the unit tests keeps its own criterion: the rule of the
- * categories is about the tests that need the application.
- */
-export function hasMoreThanUnit(categories: TestCommand[]): boolean {
-  return categories.some((category) => category.name !== UNIT_CATEGORY)
+export function testCategoryCriterion(required: string[], categories: TestCommand[]): string {
+  const missing = missingCategories(required, categories)
+  const built =
+    missing.length === 0
+      ? ""
+      : ` The categories that the project does not have yet (${missing.join(", ")}) are built.`
+  return `The tests of every category that the machine requires (${required.join(", ")}) exist, run against the preview of the worktree (the local domain of the machine, the URL in FLOW_DEV_URL) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts.${built}`
 }
 
 /**
@@ -41,10 +37,17 @@ export function hasMoreThanUnit(categories: TestCommand[]): boolean {
  *
  * The criterion is appended once: a task that comes back from the reviewer
  * keeps the criterion that it already has.
+ *
+ * A machine that requires no category at all has no criterion: the rule of
+ * the categories is off.
  */
-export function withTestCategoryCriterion(spec: FlowSpec, categories: TestCommand[]): FlowSpec {
-  if (!hasMoreThanUnit(categories)) return spec
-  const criterion = testCategoryCriterion(categories)
+export function withTestCategoryCriterion(
+  spec: FlowSpec,
+  required: string[],
+  categories: TestCommand[],
+): FlowSpec {
+  if (required.length === 0) return spec
+  const criterion = testCategoryCriterion(required, categories)
   if (spec.acceptanceCriteria.includes(criterion)) return spec
   return { ...spec, acceptanceCriteria: [...spec.acceptanceCriteria, criterion] }
 }

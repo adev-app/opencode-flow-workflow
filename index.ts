@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { FLOW_STATE_DIR, loadConfig, loadMachineConfig, parseModelRef, parseRequiredTestCategories, slugify } from "./config.ts"
+import { FLOW_STATE_DIR, loadConfig, loadMachineConfig, parseModelRef, parseRequiredTestCategories, requiredCategoriesOfAnswer, slugify } from "./config.ts"
 import { runFlow } from "./flow.ts"
 import {
   cloneRepository,
@@ -645,13 +645,11 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         const values = inputRecord(input)
         const rawCategories = values.requiredTestCategories
         if (rawCategories !== undefined) {
-          const list = Array.isArray(rawCategories) ? rawCategories : []
-          const parsed = parseRequiredTestCategories(list)
-          if (!parsed || (parsed.length === 0 && list.length > 0)) {
-            return {
-              content:
-                "The categories of the tests have to be names like unit, e2e, integration or system.",
-            }
+          // The same rule as the setup of the machine: what the tool
+          // accepts, the setup accepts too.
+          const answer = requiredCategoriesOfAnswer(rawCategories)
+          if (!answer.ok) {
+            return { content: answer.reason }
           }
         }
         const answers = setupAnswersFromInput(values)

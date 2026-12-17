@@ -134,6 +134,37 @@ export function requiredCategoriesOf(config: FlowConfig): string[] {
   return config.setup.requiredTestCategories ?? [...DEFAULT_REQUIRED_TEST_CATEGORIES]
 }
 
+/** The answer of the human about the categories of the tests. */
+export type RequiredCategoriesAnswer =
+  | { ok: true; value: string[] }
+  | { ok: false; reason: string }
+
+/**
+ * The categories of the tests that the machine requires, from an answer.
+ *
+ * The tool `flow_setup` and the setup of the machine read the answer with
+ * this one function, so that they accept the same answers.
+ *
+ * An empty list is a choice: the rule of the categories is off. A list of
+ * names that are not names is refused.
+ */
+export function requiredCategoriesOfAnswer(value: unknown): RequiredCategoriesAnswer {
+  if (!Array.isArray(value)) {
+    return {
+      ok: false,
+      reason: "The categories of the tests have to be a list of names like unit, e2e, integration or system.",
+    }
+  }
+  const parsed = parseRequiredTestCategories(value)
+  if (!parsed || (parsed.length === 0 && value.length > 0)) {
+    return {
+      ok: false,
+      reason: "The categories of the tests have to be names like unit, e2e, integration or system.",
+    }
+  }
+  return { ok: true, value: parsed }
+}
+
 /** Merge the project file over the global file, field by field. */
 export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
   if (!override || typeof override !== "object") return base

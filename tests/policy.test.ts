@@ -9,7 +9,6 @@ import {
 import {
   describeCategoryResults,
   describeMissingCategories,
-  hasMoreThanUnit,
   missingCategories,
   testCategoryCriterion,
   withTestCategoryCriterion,
@@ -63,8 +62,8 @@ describe("the policy of the categories of the tests", () => {
 })
 
 describe("the criterion that the plugin appends", () => {
-  it("appends the criterion when the project has more than the unit category", () => {
-    const spec = withTestCategoryCriterion(SPEC, [UNIT, E2E])
+  it("appends the criterion when the machine requires categories", () => {
+    const spec = withTestCategoryCriterion(SPEC, ["unit", "e2e"], [UNIT, E2E])
     expect(spec.acceptanceCriteria.length).toBe(2)
     const criterion = spec.acceptanceCriteria[1]!
     expect(criterion).toContain("unit, e2e")
@@ -73,20 +72,25 @@ describe("the criterion that the plugin appends", () => {
     expect(criterion).toContain("meaningful")
   })
 
-  it("leaves a project with only the unit category alone", () => {
-    expect(withTestCategoryCriterion(SPEC, [UNIT])).toBe(SPEC)
-    expect(hasMoreThanUnit([UNIT])).toBe(false)
-    expect(hasMoreThanUnit([UNIT, E2E])).toBe(true)
+  it("names the categories that the project does not have yet", () => {
+    const spec = withTestCategoryCriterion(SPEC, ["unit", "e2e", "system"], [UNIT])
+    const criterion = spec.acceptanceCriteria[1]!
+    expect(criterion).toContain("unit, e2e, system")
+    expect(criterion).toContain("e2e, system")
+  })
+
+  it("leaves the spec alone when the machine requires nothing", () => {
+    expect(withTestCategoryCriterion(SPEC, [], [UNIT, E2E])).toBe(SPEC)
   })
 
   it("appends the criterion only once", () => {
-    const once = withTestCategoryCriterion(SPEC, [UNIT, E2E])
-    const twice = withTestCategoryCriterion(once, [UNIT, E2E])
+    const once = withTestCategoryCriterion(SPEC, ["unit", "e2e"], [UNIT, E2E])
+    const twice = withTestCategoryCriterion(once, ["unit", "e2e"], [UNIT, E2E])
     expect(twice.acceptanceCriteria.length).toBe(2)
   })
 
-  it("names the criterion after the categories of the project", () => {
-    expect(testCategoryCriterion([E2E])).toContain("(e2e)")
+  it("names the criterion after the categories that the machine requires", () => {
+    expect(testCategoryCriterion(["e2e"], [])).toContain("(e2e)")
   })
 })
 

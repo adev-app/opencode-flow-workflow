@@ -83,6 +83,14 @@ describe("the prompt of the implementer", () => {
     expect(prompt).toContain("A test that starts a server of its own does not test the preview")
     expect(prompt).toContain("the report says so with the reason")
   })
+
+  it("has no rule of the categories when the machine requires nothing", () => {
+    const prompt = buildImplementerPrompt(FLOW, [{ name: "unit", command: "npm run test:unit" }], undefined, {
+      requiredCategories: [],
+    })
+    expect(prompt).toContain("The machine requires no category of the tests")
+    expect(prompt).not.toContain("A category that the machine requires")
+  })
 })
 
 describe("the prompt of the reviewer", () => {
@@ -130,6 +138,34 @@ describe("the prompt of the reviewer", () => {
     expect(prompt).toContain("- `<the category>`: accepted")
     expect(prompt).toContain("rejected")
     expect(prompt).toContain("is skipped silently")
+  })
+
+  it("names the categories that the project does not have yet", () => {
+    const prompt = buildReviewerPrompt(FLOW, {
+      report: "the report",
+      tests: [],
+      checks: [],
+      diffStat: "the diff",
+      baseSha: "abc123",
+      requiredCategories: ["unit", "e2e", "system"],
+      categories: [{ name: "unit", command: "npm run test:unit" }],
+    })
+    expect(prompt).toContain("The project has these categories: unit")
+    expect(prompt).toContain("The categories that the project does not have yet: e2e, system")
+    expect(prompt).toContain("A required category that the project does not have is rejected")
+  })
+
+  it("has no rule of the categories when the machine requires nothing", () => {
+    const prompt = buildReviewerPrompt(FLOW, {
+      report: "the report",
+      tests: [],
+      checks: [],
+      diffStat: "the diff",
+      baseSha: "abc123",
+      requiredCategories: [],
+    })
+    expect(prompt).toContain("The machine requires no category of the tests")
+    expect(prompt).not.toContain("- `<the category>`: accepted")
   })
 })
 

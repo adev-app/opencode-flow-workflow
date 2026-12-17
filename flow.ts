@@ -610,7 +610,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
     // the checklist of the reviewer.
     const required = requiredCategoriesOf(config)
     flow.requiredTestCategories = required
-    flow.spec = withTestCategoryCriterion(flow.spec, categories)
+    flow.spec = withTestCategoryCriterion(flow.spec, required, categories)
 
     flow.baseBranch = await gitBranch(flow.projectDir)
     flow.baseSha = await gitHeadSha(flow.projectDir)
@@ -759,6 +759,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
             diffStat,
             baseSha: flow.baseSha ?? "HEAD",
             requiredCategories: required,
+            categories,
             ...(previewInfo ? { preview: previewInfo } : {}),
           }),
           limits.stepTimeoutMs,

@@ -1,3 +1,4 @@
+import { missingCategories } from "./policy.ts"
 import type { CheckOutcome, FlowRecord, PreviewInfo, TestCommand, TestOutcome } from "./types.ts"
 
 export const MARKER_REPORT = "<!--FLOW:IMPLEMENTATION_REPORT-->"
@@ -80,6 +81,9 @@ export function testCommandText(categories: TestCommand[]): string {
  *
  * The words are the words of the agents: the tests run against the preview
  * of the worktree, and a category that is missing is built.
+ *
+ * A machine that requires no category at all has no rule of the categories:
+ * the section says so and asks for nothing.
  */
 export function testCategoryBlock(
   categories: TestCommand[],
@@ -87,14 +91,20 @@ export function testCategoryBlock(
   preview?: PreviewInfo,
 ): string {
   if (categories.length === 0) return ""
-  const requiredText = required && required.length > 0 ? required.join(", ") : "none"
   const present = testCommandText(categories)
   const against = preview
     ? "The tests of the project run against the preview of the worktree: they use `FLOW_DEV_URL` and they trust the certificate of the machine. A test that starts a server of its own does not test the preview."
     : "The tests of the project run against the preview of the worktree when the machine has one. A test that starts a server of its own does not test the preview."
+  if (!required || required.length === 0) {
+    return `## The categories of the tests
+
+The machine requires no category of the tests: the rule of the categories is off. This project has these: ${present}.
+
+${against}`
+  }
   return `## The categories of the tests
 
-The machine requires these categories: ${requiredText}. This project has these: ${present}.
+The machine requires these categories: ${required.join(", ")}. This project has these: ${present}.
 
 ${against}
 
@@ -194,6 +204,37 @@ ${MARKER_REPORT}
 `
 }
 
+/**
+ * The section of the prompt of the reviewer that names the categories of the
+ * tests.
+ *
+ * The machine names the categories that it requires, the project names the
+ * ones that it has, and the ones that the project does not have yet are
+ * named as well: the reviewer rejects a required category that is missing.
+ *
+ * A machine that requires no category at all has no rule of the categories:
+ * there is nothing to name and nothing to reject.
+ */
+export function categoriesBlock(required: string[], categories: TestCommand[]): string {
+  if (required.length === 0) {
+    return "The machine requires no category of the tests: the rule of the categories is off."
+  }
+  const present = categories.map((category) => category.name)
+  const missing = missingCategories(required, categories)
+  return `The machine requires these categories: ${required.join(", ")}.
+The project has these categories: ${present.length === 0 ? "none" : present.join(", ")}.
+The categories that the project does not have yet: ${missing.length === 0 ? "none" : missing.join(", ")}.
+
+Every required category has to exist, has to run against the preview of the worktree, and its test has to check the behaviour of the project. A test that is empty, that is skipped silently or that only checks that the process starts does not count.
+
+Name every required category with its result, one line for each, in this form:
+
+- \`<the category>\`: accepted
+- \`<the category>\`: rejected — the reason why it is not accepted
+
+A category that you reject is not merged: the change goes back to the implementer. A required category that the project does not have is rejected as well, when the implementer did not build it.`
+}
+
 export function buildReviewerPrompt(
   flow: FlowRecord,
   data: {
@@ -205,6 +246,8 @@ export function buildReviewerPrompt(
     preview?: PreviewInfo
     /** The categories of the tests that the machine requires. */
     requiredCategories?: string[]
+    /** The categories of the tests that the project has. */
+    categories?: TestCommand[]
   },
 ): string {
   const spec = flow.spec
@@ -221,10 +264,6 @@ export function buildReviewerPrompt(
           .map((t) => `- ${t.ok ? "PASS" : "FAIL"} — \`${t.name}\` (\`${t.command}\`)`)
           .join("\n")
   const failedTests = data.tests.filter((test) => !test.ok)
-  const requiredText =
-    data.requiredCategories && data.requiredCategories.length > 0
-      ? data.requiredCategories.join(", ")
-      : "none"
   return `You review one change. Your working directory is the worktree of the change. Read only, never write.
 
 # Task
@@ -266,20 +305,7 @@ ${checkLines}
 
 # The categories of the tests
 
-The machine requires these categories: ${requiredText}.
-
-Every category of the project has to exist, has to run against the preview of
-the worktree, and its test has to check the behaviour of the project. A test
-that is empty, that is skipped silently or that only checks that the process
-starts does not count.
-
-Name every category with its result, one line for each, in this form:
-
-- \`<the category>\`: accepted
-- \`<the category>\`: rejected — the reason why it is not accepted
-
-A category that you reject is not merged: the change goes back to the
-implementer.
+${categoriesBlock(data.requiredCategories ?? [], data.categories ?? [])}
 
 # The diff
 
