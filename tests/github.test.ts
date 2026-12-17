@@ -662,3 +662,74 @@ describe("the name of a branch", () => {
     }
   })
 })
+
+/**
+ * The sync and the push against a real repository.
+ *
+ * The remote is a repository of the test, on the disk of the machine. The
+ * test needs neither the network nor a token, and it runs the git of the
+ * machine for real.
+ */
+describe("the sync and the push of a real repository", () => {
+  /** A repository with a remote, and a commit that the remote does not have. */
+  async function projectWithRemote(): Promise<{ dir: string; remote: string }> {
+    const root = temporaryDirectory()
+    const remote = join(root, "remote.git")
+    const dir = join(root, "project")
+    await runShell(`git init --quiet --bare '${remote}'`)
+    // The remote names the branch that the project uses.
+    await runShell(`git -C '${remote}' symbolic-ref HEAD refs/heads/main`)
+    mkdirSync(dir, { recursive: true })
+    await runShell("git init --quiet", { cwd: dir })
+    await runShell("git checkout --quiet -b main", { cwd: dir })
+    await runShell("git -c user.email=flow@test -c user.name=flow commit --quiet --allow-empty -m first", {
+      cwd: dir,
+    })
+    await runShell(`git remote add origin '${remote}'`, { cwd: dir })
+    await runShell("git push --quiet --set-upstream origin main", { cwd: dir })
+    // A commit that only the remote has.
+    const other = join(root, "other")
+    await runShell(`git clone --quiet '${remote}' '${other}'`)
+    await runShell("git -c user.email=flow@test -c user.name=flow commit --quiet --allow-empty -m second", {
+      cwd: other,
+    })
+    const pushed = await runShell("git push --quiet origin main", { cwd: other })
+    expect(pushed.ok, pushed.output).toBe(true)
+    return { dir, remote }
+  }
+
+  it("brings the commits of the remote in", async () => {
+    const { dir } = await projectWithRemote()
+    const report = await syncProject({ dir })
+    expect(report.action).toBe("synced")
+    expect(report.commits).toHaveLength(1)
+    expect(report.detail).toContain("second")
+    // The local branch is the branch of the remote now.
+    const head = await runShell("git log --oneline -1", { cwd: dir })
+    expect(head.output).toContain("second")
+  })
+
+  it("pushes the branch of the project to its remote", async () => {
+    const { dir, remote } = await projectWithRemote()
+    // The project is brought up to date with the remote first: a push never
+    // rewrites the history.
+    expect((await syncProject({ dir })).action).toBe("synced")
+    await runShell("git -c user.email=flow@test -c user.name=flow commit --quiet --allow-empty -m third", {
+      cwd: dir,
+    })
+    const report = await pushBranch({ dir, branch: "main", token: "ghp_secret" })
+    expect(report.pushed).toBe(true)
+    expect(report.detail).toContain("main")
+    // The commit is in the remote now.
+    const log = await runShell("git log --oneline -1 main", { cwd: remote })
+    expect(log.output).toContain("third")
+  })
+
+  it("pushes nothing when the remote has commits that the project does not have", async () => {
+    const { dir } = await projectWithRemote()
+    // The project never took the commit of the remote in.
+    const report = await pushBranch({ dir, branch: "main", token: "ghp_secret" })
+    expect(report.pushed).toBe(false)
+    expect(report.detail).toContain("could not be pushed")
+  })
+})
