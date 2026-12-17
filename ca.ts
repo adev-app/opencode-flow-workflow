@@ -1,5 +1,13 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import {
+  UPDATE_CA_TRUST_STORE,
+  detectDistribution,
+  trustStoreOf,
+  updateCaCertificatesTrustStore,
+  type Distribution,
+  type TrustStore,
+} from "./distribution.ts"
 import type { CommandRunner } from "./runner.ts"
 import { runShell, shellQuote } from "./runner.ts"
 
@@ -239,16 +247,36 @@ function copyWithBackup(source: string, target: string): string | undefined {
 }
 
 /** The steps the human has to do by hand to trust the certificate. */
-export function manualTrustSteps(certPath: string, platform: NodeJS.Platform): string[] {
+export function manualTrustSteps(
+  certPath: string,
+  platform: NodeJS.Platform,
+  distribution?: Distribution,
+): string[] {
   if (platform === "darwin") {
     return [
       `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ${certPath}`,
     ]
   }
-  return [
-    `sudo cp ${certPath} /usr/local/share/ca-certificates/flow-local-ca.crt`,
-    "sudo update-ca-certificates",
-  ]
+  return trustStoreOf(distribution).manualSteps(certPath)
+}
+
+/**
+ * The trust store that the machine really has.
+ *
+ * The commands of the machine say which one it is: `update-ca-trust` reads
+ * its anchors from another folder than `update-ca-certificates`, and a
+ * machine with neither of them has only the steps of the human.
+ */
+async function trustStoreOfMachine(
+  runner: CommandRunner,
+  distribution: Distribution | undefined,
+): Promise<TrustStore> {
+  const trust = await runner("command -v update-ca-trust", { timeoutMs: 30_000 })
+  if (trust.ok) return UPDATE_CA_TRUST_STORE
+  const certificates = await runner("command -v update-ca-certificates", { timeoutMs: 30_000 })
+  if (certificates.ok) return updateCaCertificatesTrustStore(distribution)
+  const store = trustStoreOf(distribution)
+  return { anchors: store.anchors, manualSteps: store.manualSteps }
 }
 
 /**
@@ -266,11 +294,14 @@ export async function installTrustedCertificate(options: {
   uid?: number
   /** The folder of the trust store of the machine. */
   targetDir?: string
+  /** The distribution of the machine. The tests give one of their own. */
+  distribution?: Distribution
 }): Promise<TrustResult> {
   const runner = options.runner ?? runShell
   const platform = options.platform ?? process.platform
   const uid = options.uid ?? process.getuid?.() ?? 0
-  const manualSteps = manualTrustSteps(options.certPath, platform)
+  const distribution = options.distribution ?? detectDistribution()
+  const manualSteps = manualTrustSteps(options.certPath, platform, distribution)
 
   if (uid !== 0) {
     return {
@@ -302,7 +333,20 @@ export async function installTrustedCertificate(options: {
     }
   }
 
-  const targetDir = options.targetDir ?? "/usr/local/share/ca-certificates"
+  // The trust store of the machine is the one of its distribution. The
+  // commands of the machine say which one it is.
+  const store = await trustStoreOfMachine(runner, distribution)
+  if (!store.refresh) {
+    return {
+      ok: false,
+      method: "none",
+      detail:
+        "This machine has no command that refreshes the trust store (neither update-ca-certificates nor update-ca-trust).",
+      manualSteps,
+    }
+  }
+
+  const targetDir = options.targetDir ?? store.anchors
   if (!existsSync(targetDir)) {
     return {
       ok: false,
@@ -317,23 +361,23 @@ export async function installTrustedCertificate(options: {
   } catch (error) {
     return {
       ok: false,
-      method: "update-ca-certificates",
+      method: store.refresh,
       detail: `The certificate could not be copied into ${targetDir}: ${error instanceof Error ? error.message : String(error)}`,
       manualSteps,
     }
   }
-  const update = await runner("update-ca-certificates", { timeoutMs: 120_000 })
+  const update = await runner(store.refresh, { timeoutMs: 120_000 })
   if (!update.ok) {
     return {
       ok: false,
-      method: "update-ca-certificates",
+      method: store.refresh,
       detail: `The trust store of the machine could not be updated: ${update.output}`,
       manualSteps,
     }
   }
   return {
     ok: true,
-    method: "update-ca-certificates",
+    method: store.refresh,
     detail: `The certificate of the machine is trusted by the machine. It was written to ${target}.`,
     manualSteps: [],
   }
