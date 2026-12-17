@@ -214,19 +214,63 @@ settings and the command that fills them in:
 bash ~/.config/opencode/plugins/flow/install.sh --wizard
 ```
 
+Before the first question, the wizard checks what the machine needs. Every
+missing thing is named in plain language with the command that installs it,
+and every missing thing gets a question of its own. A missing thing is a
+question and not an error: the machine keeps working with what it has.
+
 The wizard asks exactly for the domain, the DNS server and the folder of the
 projects, and optionally for the HTTPS and HTTP ports and for the password of
 the proxy. It asks for the token of GitHub with a hidden input and for the
-organization of GitHub, which is optional. It asks whether the web UI of
-OpenCode should be served under `opencode.<domain>`, and for the user name
-and the password of the web UI when the answer is yes. Every answer is
-checked before it is used: the domain has at least two parts of letters,
-digits and hyphens, the DNS server is an IPv4 or an IPv6 address, and the
-folder is an absolute path that can be written to. An answer that is not
-accepted is asked again with the reason.
+organization of GitHub, which is optional. It asks about the web UI of
+OpenCode only when there is one. Every answer is checked before it is used:
+the domain has at least two parts of letters, digits and hyphens, the DNS
+server is an IPv4 or an IPv6 address, and the folder is an absolute path
+that can be written to. An answer that is not accepted is asked again with
+the reason.
 
 The wizard never changes a setting of the machine without a confirmation, and
 it writes a backup of the file it changes (`flow.json.backup`).
+
+### The requirements of the machine
+
+The check comes before the questions of the setup, so that the human hears
+about a missing tool before the answers of the setup.
+
+| Requirement | What the machine needs it for | How it is checked |
+| --- | --- | --- |
+| `git` | the worktree, the commits and the merge of a flow | `git --version` |
+| `openssl` | the certificate authority of the machine | `openssl version` |
+| `curl` | the API of GitHub | `curl --version` |
+| Docker | the previews, which run in containers | `docker --version` |
+| a runtime that understands TypeScript | the wizard, which is a program of TypeScript | `bun --version`, `node --version`, `deno --version`, `npx --version` |
+| the root user | the trust store of the machine and the ports 80 and 443 | the user id of the process |
+
+Node 22.6 or newer understands TypeScript without a flag. Deno understands
+it, and `npx` runs `tsx`, which understands it.
+
+Every missing thing gets a question of its own:
+
+```text
+The wizard checks what the machine needs before it asks anything:
+  - Docker is missing. Without it the previews of the machine cannot be built. Install it with: curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh
+May Docker be installed with the official installation of Docker? [y/N]: y
+```
+
+- A yes runs the installation of the vendor: the official installation of
+  Docker, and the official script of Node
+  (`https://nodejs.org/install.sh`). The wizard never runs the package
+  manager of the distribution: the command of the distribution is printed for
+  the human instead.
+- A no leaves the machine as it is, and the report says what the wizard
+  cannot do without the thing.
+- The root user cannot be installed: it gets a question all the same, and the
+  wizard says what it cannot do without it, and how to have it.
+- The answers are remembered in `~/.local/state/opencode/flow/requirements.json`,
+  outside of every repository. A second run of the wizard does not ask again.
+
+The report of the wizard names every requirement: what was installed, what
+was kept as it is and what could not be done.
 
 ### The folder of the projects
 
@@ -327,6 +371,7 @@ repository:
 │   ├── leaf.key    the private key of the certificate of the proxy, mode 0600
 │   ├── leaf.crt    the certificate of the proxy
 │   └── leaf.cnf    the names of the certificate
+├── requirements.json  the answers of the human about the requirements
 └── routes.json     the registry of the previews
 ```
 
@@ -345,7 +390,15 @@ browser of the machine trusts the previews:
 | System | What the plugin does |
 | --- | --- |
 | Debian, Ubuntu | it copies the certificate to `/usr/local/share/ca-certificates/flow-local-ca.crt` and runs `update-ca-certificates` |
+| Fedora, RHEL, CentOS, Rocky, AlmaLinux | it copies the certificate to `/etc/pki/ca-trust/source/anchors/flow-local-ca.crt` and runs `update-ca-trust extract` |
+| Alpine, openSUSE | it copies the certificate to `/usr/share/ca-certificates/flow-local-ca.crt` and runs `update-ca-certificates` |
 | macOS | it runs `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain` |
+
+The machine says which trust store it has: the wizard looks for
+`update-ca-trust` first, and for `update-ca-certificates` after it. A machine
+with neither of them has no trust store that the wizard can write: the
+wizard prints the exact steps of the distribution instead, and the machine
+keeps working.
 
 Only the root user may change the trust store. When the plugin may not do
 it, the wizard prints the exact steps:
@@ -675,17 +728,28 @@ the web server of the machine, which listens on `10.10.10.27:9999` by
 default. The address and the port are the settings `webUiAddress` and
 `webUiPort` of the machine.
 
-The wizard asks whether the web UI should be served there, and asks for the
-user name and the password when the answer is yes:
+The wizard asks about the web UI only when there is one. When no web
+server of the machine answers, it asks whether the web UI should be started
+and on which port; when there is a web server, it does not ask that. Then it
+asks whether the web UI should be served under `opencode.<domain>`, and for
+the user name and the password when the answer is yes:
 
 ```text
+The web UI of OpenCode does not answer on this machine. Should it be started? [y/N]: y
+The port of the web server of the machine (for example 9999) [9999]:
 The web UI of OpenCode should be served under opencode.local.test [y/N]: y
 The user name of the web UI of OpenCode [opencode]:
 The password of the web UI of OpenCode (an empty answer keeps the password that is there):
 ```
 
+- A web UI that is not there and that the human does not want started changes
+  nothing on the machine: no setting is written and no setting is taken away.
 - The password is asked with a hidden input, and an empty answer keeps the
   password that is there.
+- The hidden input shows one star per character of the secret. A backspace
+  removes one star, a paste of many characters shows one star per character,
+  and no control character of the terminal ever adds a star. The secret
+  itself never appears in the output.
 - The host, the user name and the password go into the `setup` section of
   the configuration of the machine. The file keeps the mode 0600 as soon as
   it holds a password.
@@ -834,6 +898,28 @@ other machines is local.
   checkout. A task that starts begins on the branch that the remote has.
 - The sync and the push report what they did in words: which commits came
   in, which branch was pushed, and why nothing happened.
+
+## The requirements of the package
+
+| Requirement | What it is for |
+| --- | --- |
+| OpenCode 2.5 or newer | the plugin uses the V2 plugin API |
+| `git` | the worktree, the commits and the merge of a flow |
+| `openssl` | the certificate authority of the machine |
+| `curl` | the API of GitHub |
+| Docker | the previews, which run in containers |
+| a runtime that understands TypeScript | the wizard: `bun`, Node 22.6 or newer, `deno`, or `npx` with `tsx` |
+| the root user | the trust store of the machine and the ports 80 and 443 |
+| a distribution whose trust store the wizard writes | Debian and Ubuntu, Fedora, RHEL, CentOS, Rocky, AlmaLinux, Alpine, openSUSE and macOS |
+
+The wizard checks the requirements of the machine before it asks anything,
+and it asks whether it may install every missing thing. The installation of
+a tool is always the one of its vendor, and never the package manager of the
+distribution.
+
+The plugin has no runtime dependency. The published `@opencode-ai/plugin`
+package lags behind the runtime of the binary, so the plugin imports nothing
+and types its context structurally.
 
 ## Why there is no import of the plugin SDK
 

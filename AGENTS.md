@@ -29,6 +29,9 @@ dns.ts        the name resolution of the machine and the check of the DNS
 github.ts     GitHub: the token, the API, the clone, the push, the sync
 wizard.ts     the guided setup, with the questions
 wizard-cli.ts the guided setup, from the command line
+requirements.ts the requirements of a fresh machine and the questions of them
+distribution.ts the distribution of the machine: its packages and its trust store
+hidden.ts     the hidden input of the secrets of the wizard
 proxy.ts      the reverse proxy of the previews
 proxy-daemon.ts the proxy of the machine, in a process of its own
 preview.ts    the runtime of the previews: the stack, the image, the container

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs"
+import type { CommandRunner } from "./runner.ts"
 import type { SetupConfig } from "./types.ts"
 
 /**
@@ -30,6 +31,33 @@ export const WEB_UI_DEFAULT_ADDRESS = "10.10.10.27"
 
 /** The port of the web server of the machine. */
 export const WEB_UI_DEFAULT_PORT = 9999
+
+/** The question of the port of the web server of the machine. */
+export const WEB_UI_PORT_QUESTION = "The port of the web server of the machine"
+
+/**
+ * Does the web server of the machine answer?
+ *
+ * The wizard asks about the web UI only when there is one. The server is
+ * asked with curl, and a server that asks for a password answers all the
+ * same: the answer is enough.
+ *
+ * The address and the port come from the settings of the machine, and they
+ * are checked before they go into a command.
+ */
+export async function webServerAnswers(
+  runner: CommandRunner,
+  address: string,
+  port: number,
+): Promise<boolean> {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9.-]*$/.test(address)) return false
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false
+  const result = await runner(
+    `curl --silent --show-error --output /dev/null --max-time 3 http://${address}:${port}/`,
+    { timeoutMs: 15_000 },
+  )
+  return result.ok
+}
 
 /** The file of the machine that holds the password of the web server. */
 export const WEB_SERVER_ENV_PATH = "/etc/opencode/web.env"

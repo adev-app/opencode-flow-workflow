@@ -26,9 +26,13 @@ bash flow/install.sh
 ```
 
 The installer copies the agents, the skills and the global instructions into
-the configuration of OpenCode, installs the plugin, merges the
+the configuration of OpenCode, installs the plugin with its tests, merges the
 `opencode.jsonc` without losing the keys that are already there, and installs
 the official shadcn skill when it is missing.
+
+The installed plugin is a package of its own: it keeps its `package.json` and
+its tests, so `npm install && npm test` runs the tests of the plugin in
+`~/.config/opencode/plugins/flow`.
 
 | Option | What it does |
 | --- | --- |
@@ -51,6 +55,28 @@ wizard asks for them and for the optional ones:
 ```bash
 bash install.sh --wizard
 ```
+
+Before the first question, the wizard checks what the machine needs: `git`,
+`openssl`, `curl`, Docker, a runtime that understands TypeScript and the root
+user. Every missing thing is named in plain language with the command that
+installs it, and every missing thing gets a question of its own:
+
+```text
+The wizard checks what the machine needs before it asks anything:
+  - Docker is missing. Without it the previews of the machine cannot be built. Install it with: curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh
+May Docker be installed with the official installation of Docker? [y/N]: y
+```
+
+A yes runs the installation of the vendor: the official installation of
+Docker, and the official script of Node. The wizard never runs the package
+manager of the distribution: the command of the distribution is printed for
+the human instead. A no leaves the machine as it is, and the wizard says what
+it cannot do without the thing. The root user cannot be installed at all: it
+gets a question all the same, and the wizard says what it cannot do without
+it. The answers are remembered in the state directory of the machine, so a
+second run does not ask again.
+
+Then the wizard asks the questions of the setup:
 
 ```text
 The local domain of the machine (for example local.test): local.test
@@ -291,19 +317,32 @@ forwards it to the web server of the machine, which listens on
 `10.10.10.27:9999` by default. The address and the port are settings of the
 machine.
 
-The wizard asks whether the web UI should be served there, and asks for the
-user name and the password when the answer is yes:
+The wizard asks about the web UI only when there is one. When no web
+server of the machine answers, it asks whether the web UI should be started
+and on which port; when there is a web server, it does not ask that. Then it
+asks whether the web UI should be served under `opencode.<domain>`, and for
+the user name and the password when the answer is yes:
 
 ```text
+The web UI of OpenCode does not answer on this machine. Should it be started? [y/N]: y
+The port of the web server of the machine (for example 9999) [9999]:
 The web UI of OpenCode should be served under opencode.local.test [y/N]: y
 The user name of the web UI of OpenCode [opencode]:
 The password of the web UI of OpenCode (an empty answer keeps the password that is there):
 ```
 
+A web UI that is not there and that the human does not want started changes
+nothing on the machine: no setting is written and no setting is taken away.
+
 The password is asked with a hidden input, and it goes into the `setup`
 section of the configuration of the machine, next to the password of the
 proxy. The file of the machine keeps the mode 0600 as soon as it holds a
 password.
+
+The hidden input shows one star per character of the secret: a backspace
+removes one star, a paste of many characters shows one star per character,
+and no control character of the terminal ever adds a star. The secret itself
+never appears in the output.
 
 The proxy asks for the user name and the password with Basic Auth before it
 forwards anything, and it compares the answer in constant time, like the
@@ -418,6 +457,9 @@ flow/
 ├── github.ts         GitHub: the token, the API, the clone, the push, the sync
 ├── setup.ts, ca.ts, dns.ts, wizard.ts, wizard-cli.ts
 │   the setup of the machine: the wizard, the certificate authority, Docker
+├── requirements.ts, distribution.ts
+│   the requirements of the machine and the distribution that it runs
+├── hidden.ts         the hidden input of the secrets of the wizard
 ├── proxy.ts, proxy-daemon.ts, routes.ts
 │   the reverse proxy of the previews and the registry of the routes
 ├── webui.ts          the web UI of OpenCode: the route and the credentials
@@ -503,7 +545,17 @@ See [docs/plugin.md](docs/plugin.md) for every key.
 - OpenCode 2.5 or newer. The plugin uses the V2 plugin API.
 - `git`. The worktree, the commits and the merge are git.
 - `openssl`. The certificate authority of the machine is made with it.
+- `curl`. The API of GitHub is asked with it.
 - Docker. The previews run in containers.
+- A runtime that understands TypeScript, for the wizard: `bun`, Node 22.6 or
+  newer, `deno`, or `npx` with `tsx`.
+- The root user, for the trust store of the machine and for the ports 80 and
+  443.
+- A distribution whose trust store the wizard writes: Debian and Ubuntu
+  (`update-ca-certificates`), Fedora, RHEL, CentOS, Rocky and AlmaLinux
+  (`update-ca-trust`), Alpine and openSUSE (`update-ca-certificates`), and
+  macOS (the keychain of the system). On every other distribution the wizard
+  prints the exact steps of the human.
 - Node.js, only for the installer and the design gate.
 - No npm dependency of the plugin itself. The published `@opencode-ai/plugin`
   package lags behind the runtime of the binary, so the plugin imports

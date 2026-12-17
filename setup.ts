@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join } from "node:path"
 import { ensureCertificateAuthority, installTrustedCertificate } from "./ca.ts"
 import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
 import { checkLocalDns } from "./dns.ts"
+import { DOCKER_INSTALL_COMMAND } from "./requirements.ts"
 import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
 import type { SetupConfig, SetupOutcome, SetupQuestion, SetupReport } from "./types.ts"
 import { readWebServerCredentials, webUiRouteOf } from "./webui.ts"
@@ -640,8 +641,7 @@ export type DockerState = {
 }
 
 /** The official installation of Docker. */
-export const DOCKER_INSTALL_COMMAND =
-  "curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh"
+export { DOCKER_INSTALL_COMMAND } from "./requirements.ts"
 
 /** Is Docker on the machine, and does its daemon answer? */
 export async function detectDocker(runner: CommandRunner = runShell): Promise<DockerState> {
