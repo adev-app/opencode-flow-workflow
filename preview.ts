@@ -43,6 +43,11 @@ const IGNORED_IN_IMAGE = new Set([
 /** The stacks the plugin knows. */
 export type PreviewStackId = "next" | "vite" | "nuxt" | "astro" | "static" | "node"
 
+/** Is the name of a stack one the plugin knows? */
+export function isStackId(value: string): value is PreviewStackId {
+  return (["next", "vite", "nuxt", "astro", "static", "node"] as string[]).includes(value)
+}
+
 /** How a project is built and served. */
 export type PreviewStack = {
   id: PreviewStackId
@@ -224,7 +229,9 @@ export function stackWithOverride(stack: PreviewStack, override: PreviewConfig |
   const startCommand = override.startCommand ?? startCommandFor(stack, port)
   return {
     ...stack,
-    ...(override.stack ? { id: override.stack as PreviewStackId, label: override.stack } : {}),
+    // A stack that the plugin does not know is ignored: the detection of the
+    // project is better than a name that nothing can build.
+    ...(override.stack && isStackId(override.stack) ? { id: override.stack, label: override.stack } : {}),
     ...(override.buildCommand ? { buildCommand: override.buildCommand } : {}),
     startCommand,
     port,

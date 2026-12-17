@@ -173,6 +173,15 @@ describe("the stack of a project", () => {
     const stack = stackWithOverride(detectStack(directory), { port: 4321 })
     expect(stack.startCommand).toContain("-p 4321")
   })
+
+  it("ignores a stack that the plugin does not know", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ dependencies: { next: "15.0.0" } }),
+    })
+    const stack = stackWithOverride(detectStack(directory), { stack: "svelte-kit" })
+    expect(stack.id).toBe("next")
+    expect(stack.startCommand).toContain("next start")
+  })
 })
 
 describe("the image of a preview", () => {
