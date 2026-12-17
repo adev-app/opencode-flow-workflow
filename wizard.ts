@@ -31,6 +31,7 @@ import {
   type Validation,
 } from "./setup.ts"
 import type { SetupConfig, SetupQuestion, SetupReport } from "./types.ts"
+import { WEB_SERVER_USER, WEB_UI_KEYS, webUiHostOf } from "./webui.ts"
 
 /**
  * The guided setup of the machine.
@@ -204,6 +205,13 @@ export async function askDnsServer(
 export const GITHUB_ORGANIZATION_QUESTION =
   "The GitHub organization that the token belongs to (an empty answer means the account of the person)"
 
+/** The question of the user name of the web UI of OpenCode. */
+export const WEB_UI_USER_QUESTION = "The user name of the web UI of OpenCode"
+
+/** The question of the password of the web UI of OpenCode. */
+export const WEB_UI_PASSWORD_QUESTION =
+  "The password of the web UI of OpenCode (an empty answer keeps the password that is there)"
+
 /**
  * The report of the check of a token, without the token itself.
  *
@@ -343,6 +351,54 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       answers.proxyPassword = passwordResult.value
     }
 
+    // The web UI of OpenCode. It is a service of the machine and not a
+    // preview: no container, no image and no build.
+    const webUiHost = webUiHostOf(answers.domain ?? setup.domain ?? "")
+    const serveWebUi = await askYesNo(
+      reader,
+      output,
+      `The web UI of OpenCode should be served under ${webUiHost}`,
+    )
+    output.write("\n")
+    const remove: string[] = []
+    if (serveWebUi) {
+      answers.webUiHost = webUiHost
+      const user = await askOptional(
+        reader,
+        output,
+        WEB_UI_USER_QUESTION,
+        setup.webUiUser ?? WEB_SERVER_USER,
+      )
+      if (user) answers.webUiUser = user
+      // The password is a secret: it is asked with a hidden input, and an
+      // empty answer keeps the password that is there.
+      for (;;) {
+        output.write(`${WEB_UI_PASSWORD_QUESTION}: `)
+        mute.active = true
+        const webUiPassword = (await reader.next()).trim()
+        mute.active = false
+        output.write("\n")
+        if (!webUiPassword) {
+          if (setup.webUiPassword) break
+          output.write("The password of the web UI of OpenCode is needed.\n")
+          continue
+        }
+        const webUiPasswordResult = validatePassword(
+          webUiPassword,
+          "The password of the web UI of OpenCode",
+        )
+        if (!webUiPasswordResult.ok) {
+          output.write(`${webUiPasswordResult.reason}\n`)
+          continue
+        }
+        answers.webUiPassword = webUiPasswordResult.value
+        break
+      }
+    } else {
+      // The human does not want the web UI: its settings go away.
+      remove.push(...WEB_UI_KEYS)
+    }
+
     // The token of GitHub. It is asked with a hidden input, because it is a
     // secret, and an empty answer keeps the token that is there.
     output.write("The GitHub token (an empty answer keeps the token that is there): ")
@@ -398,6 +454,9 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       `  password:      ${answers.proxyPassword ? "yes" : setup.proxyPassword ? "yes (unchanged)" : "no"}\n`,
     )
     output.write(
+      `  web UI:        ${serveWebUi ? (answers.webUiHost ?? setup.webUiHost ?? webUiHost) : "not served"}\n`,
+    )
+    output.write(
       `  github token:  ${newToken ? "yes" : setup.githubAccount || setup.githubOrganization ? "yes (unchanged)" : "no"}\n`,
     )
     output.write(
@@ -435,6 +494,9 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       // An answer that is different from the one that is already there is a
       // change the human asked for. A key is never overwritten silently.
       overwrite: changedKeys(setup, answers),
+      // The settings of the web UI go away when the human says that the web
+      // UI is not served.
+      ...(remove.length > 0 ? { remove } : {}),
       ...(options.runner ? { runner: options.runner } : {}),
       ...(options.resolveDns ? { resolveDns: options.resolveDns } : {}),
       ...(options.machineIps ? { machineIps: options.machineIps } : {}),
