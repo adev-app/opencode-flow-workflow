@@ -1,0 +1,611 @@
+import { timingSafeEqual } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { createServer as createHttpServer, request as httpRequest } from "node:http"
+import { createServer as createHttpsServer } from "node:https"
+import type { IncomingMessage, Server, ServerResponse } from "node:http"
+import { join } from "node:path"
+import type { Duplex } from "node:stream"
+import { FLOW_STATE_DIR, loadMachineConfig } from "./config.ts"
+import { ensureCertificateAuthority } from "./ca.ts"
+import { findRoute, hostForRoute, loadRoutes, matchHost, routesPath } from "./routes.ts"
+import { CA_DIR, devDomainOf } from "./setup.ts"
+import type { CommandRunner } from "./runner.ts"
+import type { PreviewRoute, ProxyStatus } from "./types.ts"
+
+/**
+ * The reverse proxy of the previews.
+ *
+ * It runs inside the server of OpenCode, it terminates TLS with the
+ * certificate of the machine and it sends every request to the preview
+ * server that was registered for the hostname of the request.
+ *
+ * `<project>.<domain>` is the production preview of a project,
+ * `<project>.dev.<domain>` is its development preview.
+ */
+
+export type ProxyOptions = {
+  /** The local domain of the machine. */
+  domain: string
+  /** The domain of the development previews. */
+  devDomain: string
+  /** The port of the HTTP proxy. */
+  httpPort: number
+  /** The port of the HTTPS proxy. */
+  httpsPort: number
+  /** The port the proxy takes when the HTTP port cannot be bound. */
+  fallbackHttpPort?: number
+  /** The port the proxy takes when the HTTPS port cannot be bound. */
+  fallbackHttpsPort?: number
+  /** The password of the proxy. Without it the proxy is open. */
+  password?: string
+  /** The file of the registry of the previews. */
+  routesPath: string
+  /** The root certificate of the machine. */
+  caCertPath: string
+  /** The certificate of the proxy. */
+  leafCertPath: string
+  /** The private key of the certificate of the proxy. */
+  leafKeyPath: string
+  /** The seconds a preview may take before the proxy gives up. */
+  upstreamTimeoutMs?: number
+}
+
+export type ProxyHandle = {
+  status: ProxyStatus
+  /** Stop the proxy. */
+  close: () => Promise<void>
+}
+
+/** The headers that belong to one connection and never to the message. */
+const HOP_BY_HOP = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+])
+
+/**
+ * The part of a server the proxy uses.
+ *
+ * The HTTP server and the HTTPS server are different types in Node, and the
+ * proxy needs the same handful of methods from both of them.
+ */
+type ProxyServer = Pick<
+  Server,
+  "listen" | "address" | "close" | "once" | "removeListener" | "listening" | "on" | "closeAllConnections"
+>
+
+/** The hostname of a request, without the port. */
+export function normalizeHost(host: string | undefined): string {
+  if (!host) return ""
+  const value = host.trim().toLowerCase()
+  if (value.startsWith("[")) {
+    // An IPv6 address in brackets: [::1]:8080
+    const end = value.indexOf("]")
+    return end === -1 ? value : value.slice(0, end + 1)
+  }
+  const colon = value.indexOf(":")
+  return colon === -1 ? value : value.slice(0, colon)
+}
+
+/** Compare two secrets without telling how much of them is equal. */
+export function secretEquals(left: string, right: string): boolean {
+  const a = Buffer.from(left, "utf8")
+  const b = Buffer.from(right, "utf8")
+  if (a.length !== b.length) return false
+  return timingSafeEqual(a, b)
+}
+
+/**
+ * Is the request allowed to pass?
+ *
+ * Without a password every request passes. With a password the request has
+ * to carry it; the name of the user does not matter.
+ */
+export function isAuthorized(request: IncomingMessage, password: string | undefined): boolean {
+  if (!password) return true
+  const header = request.headers.authorization
+  if (!header || !header.toLowerCase().startsWith("basic ")) return false
+  const encoded = header.slice(6).trim()
+  let decoded = ""
+  try {
+    decoded = Buffer.from(encoded, "base64").toString("utf8")
+  } catch {
+    return false
+  }
+  const separator = decoded.indexOf(":")
+  const given = separator === -1 ? decoded : decoded.slice(separator + 1)
+  return secretEquals(given, password)
+}
+
+/**
+ * The text of a page, without the meaning of the markup.
+ *
+ * The host of the request and the names of the routes come from the outside,
+ * so they never go into the page as they are.
+ */
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+/** The page that says that the hostname is not known. */
+export function unknownHostPage(
+  host: string,
+  domain: string,
+  devDomain: string,
+  routes: PreviewRoute[],
+): string {
+  const known = routes
+    .map(
+      (route) =>
+        `<li><code>${escapeHtml(hostForRoute(route, domain, devDomain))}</code> &mdash; ${escapeHtml(route.kind)} preview on port ${route.port}</li>`,
+    )
+    .join("\n")
+  const list = known
+    ? `<p>The routes that are known:</p>\n<ul>\n${known}\n</ul>`
+    : `<p>No preview is registered yet.</p>`
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unknown host</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 2rem; line-height: 1.5; color: #1a1a1a; background: #ffffff; }
+  main { max-width: 40rem; margin: 0 auto; }
+  h1 { font-size: 1.4rem; }
+  code { background: #f0f0f0; padding: 0.1rem 0.3rem; border-radius: 3px; }
+  li { margin: 0.2rem 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>This host is not known</h1>
+<p>The proxy of the machine does not know the host <code>${escapeHtml(host)}</code>.</p>
+${list}
+<p>Register a preview with the tool <code>flow_preview</code>.</p>
+</main>
+</body>
+</html>
+`
+}
+
+/** The page that says that the preview server does not answer. */
+export function upstreamDownPage(host: string, port: number, reason: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The preview does not answer</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 2rem; line-height: 1.5; color: #1a1a1a; background: #ffffff; }
+  main { max-width: 40rem; margin: 0 auto; }
+  h1 { font-size: 1.4rem; }
+  code { background: #f0f0f0; padding: 0.1rem 0.3rem; border-radius: 3px; }
+</style>
+</head>
+<body>
+<main>
+<h1>The preview does not answer</h1>
+<p>The preview server for <code>${escapeHtml(host)}</code> on port ${port} does not answer.</p>
+<p>Reason: ${escapeHtml(reason)}</p>
+<p>Start the preview server, or check that it listens on the port that was registered.</p>
+</main>
+</body>
+</html>
+`
+}
+
+/**
+ * The headers of a page of the proxy.
+ *
+ * The pages carry nothing but their own text, so nothing of the outside may
+ * come into them.
+ */
+const PAGE_HEADERS = {
+  "Content-Type": "text/html; charset=utf-8",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+}
+
+/** The headers of the request, for the upstream. */
+export function forwardedHeaders(
+  request: IncomingMessage,
+  route: PreviewRoute,
+  scheme: "http" | "https",
+): Record<string, string | string[]> {
+  const headers: Record<string, string | string[]> = {}
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (value === undefined) continue
+    if (HOP_BY_HOP.has(key)) continue
+    headers[key] = value
+  }
+  headers.host = `127.0.0.1:${route.port}`
+  const client = request.socket.remoteAddress ?? ""
+  const previous = request.headers["x-forwarded-for"]
+  headers["x-forwarded-for"] = previous ? `${previous}, ${client}` : client
+  headers["x-forwarded-proto"] = scheme
+  headers["x-forwarded-host"] = request.headers.host ?? ""
+  return headers
+}
+
+/** Send the request to the preview server and pass the answer back. */
+export function proxyRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  route: PreviewRoute,
+  options: ProxyOptions,
+  scheme: "http" | "https",
+  host: string,
+): void {
+  const timeoutMs = options.upstreamTimeoutMs ?? 30_000
+  const upstream = httpRequest(
+    {
+      host: "127.0.0.1",
+      port: route.port,
+      method: request.method,
+      path: request.url,
+      headers: forwardedHeaders(request, route, scheme),
+    },
+    (upstreamResponse) => {
+      response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers)
+      upstreamResponse.pipe(response)
+    },
+  )
+  upstream.setTimeout(timeoutMs, () => {
+    upstream.destroy(
+      new Error(`The preview did not answer within ${Math.round(timeoutMs / 1000)} seconds.`),
+    )
+  })
+  upstream.on("error", (error: Error) => {
+    if (response.headersSent) {
+      response.destroy()
+      return
+    }
+    response.writeHead(502, PAGE_HEADERS)
+    response.end(upstreamDownPage(host, route.port, error.message))
+  })
+  request.pipe(upstream)
+}
+
+/** The certificate of the machine, for the browser that downloads it. */
+export function serveCaCertificate(
+  request: IncomingMessage,
+  response: ServerResponse,
+  options: ProxyOptions,
+): void {
+  let certificate: string
+  try {
+    certificate = readFileSync(options.caCertPath, "utf8")
+  } catch (error) {
+    response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" })
+    response.end(
+      `The certificate of the machine could not be read: ${error instanceof Error ? error.message : String(error)}\n`,
+    )
+    return
+  }
+  response.writeHead(200, {
+    "Content-Type": "application/x-x509-ca-cert",
+    "Content-Disposition": `attachment; filename="flow-local-ca.crt"`,
+    "Content-Length": Buffer.byteLength(certificate),
+    "Cache-Control": "no-store",
+  })
+  if (request.method === "HEAD") {
+    response.end()
+    return
+  }
+  response.end(certificate)
+}
+
+/** The handler of the requests of the proxy. */
+export function createRequestHandler(
+  options: ProxyOptions,
+  scheme: "http" | "https",
+): (request: IncomingMessage, response: ServerResponse) => void {
+  return (request, response) => {
+    const host = normalizeHost(request.headers.host)
+    if (!isAuthorized(request, options.password)) {
+      response.writeHead(401, {
+        "WWW-Authenticate": 'Basic realm="flow"',
+        "Content-Type": "text/plain; charset=utf-8",
+      })
+      response.end("The proxy of the machine asks for a password.\n")
+      return
+    }
+    if (host === `ca.${options.domain}`) {
+      serveCaCertificate(request, response, options)
+      return
+    }
+    const registry = loadRoutes(options.routesPath)
+    const match = matchHost(host, options.domain, options.devDomain)
+    const route = match ? findRoute(registry, match.project, match.kind) : undefined
+    if (!route) {
+      response.writeHead(404, PAGE_HEADERS)
+      response.end(unknownHostPage(host, options.domain, options.devDomain, registry.routes))
+      return
+    }
+    proxyRequest(request, response, route, options, scheme, host)
+  }
+}
+
+/** The handler of the WebSocket upgrades of the proxy. */
+export function createUpgradeHandler(
+  options: ProxyOptions,
+  scheme: "http" | "https",
+): (request: IncomingMessage, socket: Duplex, head: Buffer) => void {
+  return (request, socket, head) => {
+    const host = normalizeHost(request.headers.host)
+    const registry = loadRoutes(options.routesPath)
+    const match = matchHost(host, options.domain, options.devDomain)
+    const route = match ? findRoute(registry, match.project, match.kind) : undefined
+    if (!route) {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+      socket.destroy()
+      return
+    }
+    const headers: Record<string, string | string[]> = {}
+    for (const [key, value] of Object.entries(request.headers)) {
+      if (value === undefined) continue
+      headers[key] = value
+    }
+    headers.host = `127.0.0.1:${route.port}`
+    headers["x-forwarded-proto"] = scheme
+    headers["x-forwarded-host"] = request.headers.host ?? ""
+    const client = request.socket.remoteAddress ?? ""
+    const previous = request.headers["x-forwarded-for"]
+    headers["x-forwarded-for"] = previous ? `${previous}, ${client}` : client
+
+    const upstream = httpRequest({
+      host: "127.0.0.1",
+      port: route.port,
+      method: request.method,
+      path: request.url,
+      headers,
+    })
+    upstream.on("upgrade", (upstreamResponse, upstreamSocket, upstreamHead) => {
+      const status = `HTTP/1.1 ${upstreamResponse.statusCode ?? 101} ${upstreamResponse.statusMessage ?? "Switching Protocols"}`
+      const raw = upstreamResponse.rawHeaders
+      const lines: string[] = []
+      for (let index = 0; index < raw.length; index += 2) {
+        lines.push(`${raw[index]}: ${raw[index + 1] ?? ""}`)
+      }
+      socket.write(`${status}\r\n${lines.join("\r\n")}\r\n\r\n`)
+      if (upstreamHead && upstreamHead.length > 0) upstreamSocket.unshift(upstreamHead)
+      upstreamSocket.pipe(socket).pipe(upstreamSocket)
+      // A closed browser must not leave the preview server with a socket.
+      socket.on("close", () => upstreamSocket.destroy())
+    })
+    upstream.on("response", (upstreamResponse) => {
+      const status = `HTTP/1.1 ${upstreamResponse.statusCode ?? 502} ${upstreamResponse.statusMessage ?? "Bad Gateway"}`
+      socket.write(`${status}\r\nConnection: close\r\n\r\n`)
+      upstreamResponse.pipe(socket)
+      socket.end()
+    })
+    upstream.on("error", () => {
+      socket.destroy()
+    })
+    if (head && head.length > 0) upstream.write(head)
+    upstream.end()
+  }
+}
+
+/**
+ * Keep the sockets of the upgrades, so that the proxy can close them when it
+ * stops. A server waits for every open socket before it is closed.
+ */
+function trackUpgrades(
+  server: ProxyServer,
+  handler: (request: IncomingMessage, socket: Duplex, head: Buffer) => void,
+  upgrades: Set<Duplex>,
+): void {
+  server.on("upgrade", (request, socket, head) => {
+    upgrades.add(socket)
+    socket.on("close", () => upgrades.delete(socket))
+    handler(request, socket, head)
+  })
+}
+
+function listenOn(server: ProxyServer, port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error) => {
+      server.removeListener("listening", onListening)
+      reject(error)
+    }
+    const onListening = () => {
+      server.removeListener("error", onError)
+      resolve()
+    }
+    server.once("error", onError)
+    server.once("listening", onListening)
+    server.listen(port)
+  })
+}
+
+function boundPort(server: ProxyServer, fallback: number): number {
+  const address = server.address()
+  if (address && typeof address === "object") return address.port
+  return fallback
+}
+
+type ListenResult = { port?: number; fallback: boolean; error?: string }
+
+async function listenWithFallback(
+  server: ProxyServer,
+  port: number,
+  fallback: number | undefined,
+  label: string,
+): Promise<ListenResult> {
+  try {
+    await listenOn(server, port)
+    return { port: boundPort(server, port), fallback: false }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    if (fallback !== undefined && fallback !== port) {
+      try {
+        await listenOn(server, fallback)
+        return { port: boundPort(server, fallback), fallback: true }
+      } catch (secondError) {
+        const secondReason = secondError instanceof Error ? secondError.message : String(secondError)
+        return {
+          fallback: true,
+          error: `The ${label} port ${port} could not be bound (${reason}) and the fallback port ${fallback} could not be bound either (${secondReason}).`,
+        }
+      }
+    }
+    return { fallback: false, error: `The ${label} port ${port} could not be bound: ${reason}` }
+  }
+}
+
+/**
+ * Start the proxy.
+ *
+ * When a privileged port cannot be bound, the proxy takes the fallback port
+ * and says so, instead of staying silent.
+ */
+export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
+  const status: ProxyStatus = { running: false, fallback: false, errors: [], notes: [] }
+  const servers: ProxyServer[] = []
+  const upgrades = new Set<Duplex>()
+
+  const httpServer = createHttpServer(createRequestHandler(options, "http"))
+  trackUpgrades(httpServer, createUpgradeHandler(options, "http"), upgrades)
+  servers.push(httpServer)
+  const httpResult = await listenWithFallback(httpServer, options.httpPort, options.fallbackHttpPort, "HTTP")
+  if (httpResult.error) {
+    status.errors.push(httpResult.error)
+  } else {
+    status.httpPort = httpResult.port
+    if (httpResult.fallback) {
+      status.fallback = true
+      status.notes.push(
+        `The HTTP port ${options.httpPort} could not be bound, the proxy listens on ${httpResult.port} instead.`,
+      )
+    }
+  }
+
+  let certificate: Buffer
+  let key: Buffer
+  try {
+    certificate = readFileSync(options.leafCertPath)
+    key = readFileSync(options.leafKeyPath)
+  } catch (error) {
+    status.errors.push(
+      `The HTTPS proxy could not be started, because the certificate of the machine is missing: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    status.running = status.httpPort !== undefined
+    return { status, close: () => closeServers(servers, upgrades) }
+  }
+
+  const httpsServer = createHttpsServer(
+    { cert: certificate, key },
+    createRequestHandler(options, "https"),
+  )
+  trackUpgrades(httpsServer, createUpgradeHandler(options, "https"), upgrades)
+  servers.push(httpsServer)
+  const httpsResult = await listenWithFallback(
+    httpsServer,
+    options.httpsPort,
+    options.fallbackHttpsPort,
+    "HTTPS",
+  )
+  if (httpsResult.error) {
+    status.errors.push(httpsResult.error)
+  } else {
+    status.httpsPort = httpsResult.port
+    if (httpsResult.fallback) {
+      status.fallback = true
+      status.notes.push(
+        `The HTTPS port ${options.httpsPort} could not be bound, the proxy listens on ${httpsResult.port} instead.`,
+      )
+    }
+  }
+
+  status.running = status.httpPort !== undefined || status.httpsPort !== undefined
+  return { status, close: () => closeServers(servers, upgrades) }
+}
+
+async function closeServers(servers: ProxyServer[], sockets: Set<Duplex>): Promise<void> {
+  // A WebSocket that is still open would keep the server waiting for it
+  // forever, so the sockets of the upgrades go first.
+  for (const socket of sockets) socket.destroy()
+  sockets.clear()
+  await Promise.all(
+    servers.map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          if (!server.listening) {
+            resolve()
+            return
+          }
+          server.closeAllConnections()
+          server.close(() => resolve())
+        }),
+    ),
+  )
+}
+
+/** The password of the proxy: the setting of the machine, or the environment. */
+export function proxyPassword(): string | undefined {
+  const setup = loadMachineConfig().setup
+  const fromConfig = setup.proxyPassword?.trim()
+  if (fromConfig) return fromConfig
+  const fromEnv = process.env.FLOW_PROXY_PASSWORD?.trim()
+  return fromEnv ? fromEnv : undefined
+}
+
+/**
+ * Start the proxy of the machine.
+ *
+ * The proxy only starts when the machine is set up: it needs the domain and
+ * the certificate of the machine. The certificate is renewed when it
+ * approaches its expiry.
+ */
+export async function startMachineProxy(options: {
+  stateDir?: string
+  runner?: CommandRunner
+} = {}): Promise<{ handle?: ProxyHandle; reason?: string; status?: ProxyStatus }> {
+  const setup = loadMachineConfig().setup
+  const domain = setup.domain
+  if (!domain) {
+    return { reason: "The machine has no local domain yet." }
+  }
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const devDomain = devDomainOf(domain, setup.devDomain)
+  try {
+    await ensureCertificateAuthority({
+      dir: join(stateDir, CA_DIR),
+      domain,
+      devDomain,
+      ...(options.runner ? { runner: options.runner } : {}),
+    })
+  } catch (error) {
+    return {
+      reason: `The certificate of the machine could not be prepared: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const handle = await startProxy({
+    domain,
+    devDomain,
+    httpPort: setup.httpPort ?? 80,
+    httpsPort: setup.httpsPort ?? 443,
+    fallbackHttpPort: setup.fallbackHttpPort ?? 8080,
+    fallbackHttpsPort: setup.fallbackHttpsPort ?? 8443,
+    password: proxyPassword(),
+    routesPath: routesPath(stateDir),
+    caCertPath: join(stateDir, CA_DIR, "ca.crt"),
+    leafCertPath: join(stateDir, CA_DIR, "leaf.crt"),
+    leafKeyPath: join(stateDir, CA_DIR, "leaf.key"),
+  })
+  return { handle, status: handle.status }
+}

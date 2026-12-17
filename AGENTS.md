@@ -16,13 +16,21 @@ npm run typecheck     # the type check (tsc --noEmit)
 ## Structure
 
 ```text
-index.ts      the tools: flow_init, flow_start, flow_status, flow_cancel
+index.ts      the tools: flow_init, flow_start, flow_status, flow_cancel,
+              flow_setup, flow_preview
 flow.ts       the state machine of the pipeline
 config.ts     the three levels of the configuration, the detection, the helpers
 runner.ts     git and the commands
 protocol.ts   the prompts of the workers and the markers
 scaffold.ts   what a new project gets
+setup.ts      the setup of the machine: the questions, the merge, Docker
+ca.ts         the certificate authority of the machine and the trust store
+wizard.ts     the guided setup, with the questions
+wizard-cli.ts the guided setup, from the command line
+proxy.ts      the reverse proxy of the previews
+routes.ts     the registry of the previews
 types.ts      the shared types
+tests/        the tests of the plugin
 templates/    the files that a new project gets
 global/       the agents, the skills and the defaults of the machine
 docs/         the reference of the plugin
@@ -55,6 +63,8 @@ install.sh    the installer
   directory of OpenCode.
 - A command that comes from a configuration file or from an input is never
   run without a check.
+- The private keys of the certificate authority stay in the state directory
+  of the machine, with the mode 0600, and never appear in a log.
 
 ## What the flow does with this repository
 

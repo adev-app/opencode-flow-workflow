@@ -14,13 +14,21 @@ What is specific to this repository. The global standards skills
 ## Where things live
 
 ```text
-index.ts      the tools: flow_init, flow_start, flow_status, flow_cancel
+index.ts      the tools: flow_init, flow_start, flow_status, flow_cancel,
+              flow_setup, flow_preview
 flow.ts       the state machine of the pipeline
 config.ts     the three levels of the configuration, the detection, the helpers
 runner.ts     git and the commands
 protocol.ts   the prompts of the workers and the markers
 scaffold.ts   what a new project gets
+setup.ts      the setup of the machine: the questions, the merge, Docker
+ca.ts         the certificate authority of the machine and the trust store
+wizard.ts     the guided setup, with the questions
+wizard-cli.ts the guided setup, from the command line
+proxy.ts      the reverse proxy of the previews
+routes.ts     the registry of the previews
 types.ts      the shared types
+tests/        the tests of the plugin
 templates/    the files that a new project gets
 global/       the agents, the skills and the defaults of the machine
 docs/         the reference of the plugin
@@ -32,6 +40,8 @@ install.sh    the installer
 - A feature of the pipeline belongs in `flow.ts`; a tool surface belongs in
   `index.ts`; a prompt or a marker belongs in `protocol.ts`; a configuration
   key belongs in `config.ts` and `types.ts`.
+- The setup of the machine belongs in `setup.ts`, its certificate in `ca.ts`
+  and the proxy of the previews in `proxy.ts`.
 - The package has no runtime dependency. The dev dependencies are the test
   runner and the type checker.
 

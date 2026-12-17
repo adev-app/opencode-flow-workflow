@@ -307,6 +307,9 @@ function flowSummary(flow: FlowRecord): string {
 /** The whole pipeline: worktree, implementer, tests, checks, reviewer, merge. */
 export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<void> {
   try {
+    // The limits of the task win over the limits of the configuration. They
+    // apply to this flow only.
+    const limits = { ...config.limits, ...(flow.spec.limits ?? {}) }
     // ---------------------------------------------------------------- prepare
     flow.state = "created"
     flow.testCommand = flow.spec.testCommand ?? config.test.command ?? detectTestCommand(flow.projectDir)
@@ -375,7 +378,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
         ctx,
         flow.implementerSessionID!,
         prompt,
-        config.limits.stepTimeoutMs,
+        limits.stepTimeoutMs,
         MARKER_REPORT,
       )
       report = parseReport(implementerText)
@@ -399,16 +402,16 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       }
       if (!test.ok) {
         flow.fixRounds++
-        if (flow.fixRounds > config.limits.maxFixRounds) {
+        if (flow.fixRounds > limits.maxFixRounds) {
           throw new Error(
-            `The test command \`${flow.testCommand}\` still fails after ${config.limits.maxFixRounds} rounds.\n\n${test.output}`,
+            `The test command \`${flow.testCommand}\` still fails after ${limits.maxFixRounds} rounds.\n\n${test.output}`,
           )
         }
         await sendUpdate(
           ctx,
           flow,
           config,
-          `[flow ${flow.id}] The tests fail. The findings go back to the implementer (round ${flow.fixRounds} of ${config.limits.maxFixRounds}).`,
+          `[flow ${flow.id}] The tests fail. The findings go back to the implementer (round ${flow.fixRounds} of ${limits.maxFixRounds}).`,
         )
         prompt = buildFixPrompt(flow, { name: "test", command: flow.testCommand!, output: test.output })
         continue
@@ -419,16 +422,16 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       const blocking = checkOutcomes.filter((outcome) => !outcome.ok && outcome.severity === "error")
       if (blocking.length > 0) {
         flow.fixRounds++
-        if (flow.fixRounds > config.limits.maxFixRounds) {
+        if (flow.fixRounds > limits.maxFixRounds) {
           throw new Error(
-            `The checks still fail after ${config.limits.maxFixRounds} rounds.\n\n${describeChecks(checkOutcomes)}`,
+            `The checks still fail after ${limits.maxFixRounds} rounds.\n\n${describeChecks(checkOutcomes)}`,
           )
         }
         await sendUpdate(
           ctx,
           flow,
           config,
-          `[flow ${flow.id}] A check failed. The findings go back to the implementer (round ${flow.fixRounds} of ${config.limits.maxFixRounds}).`,
+          `[flow ${flow.id}] A check failed. The findings go back to the implementer (round ${flow.fixRounds} of ${limits.maxFixRounds}).`,
         )
         prompt = buildFixPrompt(flow, {
           name: "check",
@@ -461,7 +464,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
           diffStat,
           baseSha: flow.baseSha ?? "HEAD",
         }),
-        config.limits.stepTimeoutMs,
+        limits.stepTimeoutMs,
         MARKER_APPROVED,
       )
       const verdict = parseVerdict(reviewerText)
@@ -476,16 +479,16 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       }
 
       flow.reviewRounds++
-      if (flow.reviewRounds > config.limits.maxReviewRounds) {
+      if (flow.reviewRounds > limits.maxReviewRounds) {
         throw new Error(
-          `The reviewer requested changes ${flow.reviewRounds} times and the limit of ${config.limits.maxReviewRounds} is reached.\n\n${verdict.findings}`,
+          `The reviewer requested changes ${flow.reviewRounds} times and the limit of ${limits.maxReviewRounds} is reached.\n\n${verdict.findings}`,
         )
       }
       await sendUpdate(
         ctx,
         flow,
         config,
-        `[flow ${flow.id}] The reviewer requested changes. The findings go back to the implementer (round ${flow.reviewRounds} of ${config.limits.maxReviewRounds}).`,
+        `[flow ${flow.id}] The reviewer requested changes. The findings go back to the implementer (round ${flow.reviewRounds} of ${limits.maxReviewRounds}).`,
       )
       prompt = buildReviewResponsePrompt(flow, verdict.findings)
     }

@@ -1,0 +1,834 @@
+import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, isAbsolute, join } from "node:path"
+import { ensureCertificateAuthority, installTrustedCertificate } from "./ca.ts"
+import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
+import { runShell, type CommandRunner } from "./runner.ts"
+import type { SetupConfig, SetupOutcome, SetupQuestion, SetupReport } from "./types.ts"
+
+/**
+ * The setup of the machine.
+ *
+ * It asks for the local domain, the DNS server and the folder of the
+ * projects, it writes the answers into the configuration of the machine, it
+ * creates the certificate authority and it makes sure that Docker is there.
+ *
+ * The setup never overwrites a setting that the human has already made, and a
+ * second run with the same answers changes nothing.
+ */
+
+/** The result of the validation of one answer. */
+export type Validation<T> = { ok: true; value: T } | { ok: false; reason: string }
+
+/** The answers of the setup. Every key is optional. */
+export type SetupAnswers = Partial<SetupConfig>
+
+/** What the setup may do without asking again. */
+export type SetupConsent = {
+  /** Write the answers into the configuration of the machine. */
+  writeConfig?: boolean
+  /** Put the certificate of the machine into the trust store of the machine. */
+  installTrustStore?: boolean
+  /** Install Docker with the official installation of Docker. */
+  installDocker?: boolean
+  /** Start the daemon of Docker and enable it. */
+  startDocker?: boolean
+}
+
+export type SetupOptions = {
+  /** The file of the machine. It is never replaced, only merged into. */
+  configPath?: string
+  /** The state directory of the machine. */
+  stateDir?: string
+  runner?: CommandRunner
+  consent?: SetupConsent
+  /** Ask the human when a step of the setup needs a confirmation. */
+  confirm?: (request: { action: keyof SetupConsent; question: string }) => Promise<boolean>
+}
+
+/** The questions of the setup, in the order in which they are asked. */
+export const SETUP_QUESTIONS: SetupQuestion[] = [
+  {
+    key: "domain",
+    question: "The local domain of the machine",
+    example: "local.test",
+    required: true,
+  },
+  {
+    key: "dnsIp",
+    question: "The IP of the local DNS server that resolves the domain",
+    example: "127.0.0.1",
+    required: true,
+  },
+  {
+    key: "projectsRoot",
+    question: "The folder that holds the projects of the machine",
+    example: "/home/you/projects",
+    required: true,
+  },
+  {
+    key: "httpsPort",
+    question: "The port of the HTTPS proxy",
+    example: "443",
+    required: false,
+  },
+  {
+    key: "httpPort",
+    question: "The port of the HTTP proxy",
+    example: "80",
+    required: false,
+  },
+  {
+    key: "proxyPassword",
+    question: "The password of the proxy (an empty answer means no password)",
+    example: "",
+    required: false,
+  },
+]
+
+/** The questions that the setup has to ask when they are not answered yet. */
+export function missingSetupQuestions(setup: SetupConfig): SetupQuestion[] {
+  return SETUP_QUESTIONS.filter((question) => {
+    if (!question.required) return false
+    const value = setup[question.key]
+    return typeof value !== "string" || !value.trim()
+  })
+}
+
+/** The domain of the development previews. It is `dev.<domain>` by default. */
+export function devDomainOf(domain: string, configured?: string): string {
+  const value = configured?.trim()
+  if (value) return value.toLowerCase()
+  return `dev.${domain.toLowerCase()}`
+}
+
+/** The name of the Docker network of the previews. */
+export const DEFAULT_DOCKER_NETWORK = "flow-preview"
+
+/** The name of the folder of the certificate authority. */
+export const CA_DIR = "ca"
+
+// ---------------------------------------------------------------- validation
+
+/** A domain of the machine: at least two parts, letters, digits and hyphens. */
+export function validateDomain(input: string): Validation<string> {
+  const value = input.trim().toLowerCase()
+  if (!value) {
+    return { ok: false, reason: "The domain is empty. It looks like local.test." }
+  }
+  if (value.length > 253) {
+    return { ok: false, reason: "The domain is longer than 253 characters." }
+  }
+  const labels = value.split(".")
+  if (labels.length < 2) {
+    return { ok: false, reason: "The domain needs at least two parts, for example local.test." }
+  }
+  for (const label of labels) {
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label)) {
+      return {
+        ok: false,
+        reason: `The part "${label}" may only hold letters, digits and hyphens, and it may not start or end with a hyphen.`,
+      }
+    }
+    if (label.length > 63) {
+      return { ok: false, reason: `The part "${label}" is longer than 63 characters.` }
+    }
+  }
+  return { ok: true, value }
+}
+
+/** An IPv4 address. */
+export function isIPv4(value: string): boolean {
+  const parts = value.split(".")
+  if (parts.length !== 4) return false
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+}
+
+/** An IPv6 address, with or without the shortened form. */
+export function isIPv6(value: string): boolean {
+  if (!value.includes(":")) return false
+  const halves = value.split("::")
+  if (halves.length > 2) return false
+  const head = halves[0] ?? ""
+  const tail = halves.length === 2 ? (halves[1] ?? "") : ""
+  const headParts = head === "" ? [] : head.split(":")
+  const tailParts = tail === "" ? [] : tail.split(":")
+  const parts = [...headParts, ...tailParts]
+  if (parts.length === 0) return halves.length === 2
+  let count = 0
+  for (const [index, part] of parts.entries()) {
+    if (part === "") return false
+    if (part.includes(".")) {
+      if (index !== parts.length - 1 || !isIPv4(part)) return false
+      count += 2
+      continue
+    }
+    if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return false
+    count += 1
+  }
+  return halves.length === 2 ? count <= 8 : count === 8
+}
+
+/** The IP of the local DNS server: an IPv4 or an IPv6 address. */
+export function validateDnsIp(input: string): Validation<string> {
+  const value = input.trim()
+  if (!value) {
+    return { ok: false, reason: "The IP of the DNS server is empty. It looks like 127.0.0.1." }
+  }
+  if (!isIPv4(value) && !isIPv6(value)) {
+    return {
+      ok: false,
+      reason: "The DNS server needs an IP address, for example 127.0.0.1 or fd00::1.",
+    }
+  }
+  return { ok: true, value }
+}
+
+/** `~/projects` becomes `/home/you/projects`. */
+export function expandHome(path: string): string {
+  const value = path.trim()
+  if (value === "~") return homedir()
+  if (value.startsWith("~/")) return join(homedir(), value.slice(2))
+  return value
+}
+
+/** The folder of the projects: an absolute path that can be written to. */
+export function validateProjectsRoot(input: string): Validation<string> {
+  const value = expandHome(input)
+  if (!value) {
+    return { ok: false, reason: "The folder of the projects is empty. It looks like /home/you/projects." }
+  }
+  if (!isAbsolute(value)) {
+    return {
+      ok: false,
+      reason: "The folder of the projects must be an absolute path, for example /home/you/projects.",
+    }
+  }
+  // The folder itself may not exist yet, but the folder that holds it has to
+  // be writable, otherwise it can never be created.
+  let existing = value
+  while (!existsSync(existing)) {
+    const parent = dirname(existing)
+    if (parent === existing) break
+    existing = parent
+  }
+  try {
+    accessSync(existing, constants.W_OK)
+  } catch {
+    return {
+      ok: false,
+      reason: `The folder ${existing} cannot be written to, so the projects cannot live in ${value}.`,
+    }
+  }
+  return { ok: true, value }
+}
+
+/** A port of the proxy: a number between 1 and 65535. */
+export function validatePort(input: string | number): Validation<number> {
+  const text = typeof input === "number" ? String(input) : input.trim()
+  if (!text) {
+    return { ok: false, reason: "The port is empty. It looks like 443." }
+  }
+  if (!/^\d+$/.test(text)) {
+    return { ok: false, reason: "A port is a number, for example 443." }
+  }
+  const value = Number(text)
+  if (value < 1 || value > 65535) {
+    return { ok: false, reason: "A port is between 1 and 65535." }
+  }
+  return { ok: true, value }
+}
+
+/** The password of the proxy. An empty answer means that there is none. */
+export function validatePassword(input: string): Validation<string> {
+  const value = input
+  if (!value.trim()) {
+    return { ok: true, value: "" }
+  }
+  if (value.trim().length < 8) {
+    return {
+      ok: false,
+      reason: "The password of the proxy needs at least 8 characters.",
+    }
+  }
+  return { ok: true, value }
+}
+
+/**
+ * The answers of the setup, checked one by one.
+ *
+ * An answer that is not accepted comes back as a question with the reason,
+ * so that the wizard can ask it again.
+ */
+export function validateAnswers(raw: Record<string, unknown>): {
+  values: SetupAnswers
+  questions: SetupQuestion[]
+} {
+  const values: SetupAnswers = {}
+  const questions: SetupQuestion[] = []
+
+  const question = (key: keyof SetupConfig): SetupQuestion => {
+    const found = SETUP_QUESTIONS.find((entry) => entry.key === key)
+    if (found) return found
+    return { key, question: String(key), example: "", required: false }
+  }
+
+  const text = (key: keyof SetupConfig): string | undefined => {
+    const value = raw[key]
+    if (value === undefined || value === null) return undefined
+    if (typeof value === "string") return value
+    if (typeof value === "number" || typeof value === "boolean") return String(value)
+    return undefined
+  }
+
+  const domain = text("domain")
+  if (domain !== undefined) {
+    const result = validateDomain(domain)
+    if (result.ok) values.domain = result.value
+    else questions.push({ ...question("domain"), reason: result.reason })
+  }
+
+  const devDomain = text("devDomain")
+  if (devDomain !== undefined && devDomain.trim()) {
+    const result = validateDomain(devDomain)
+    if (result.ok) values.devDomain = result.value
+    else questions.push({ ...question("devDomain"), reason: result.reason })
+  }
+
+  const dnsIp = text("dnsIp")
+  if (dnsIp !== undefined) {
+    const result = validateDnsIp(dnsIp)
+    if (result.ok) values.dnsIp = result.value
+    else questions.push({ ...question("dnsIp"), reason: result.reason })
+  }
+
+  const projectsRoot = text("projectsRoot")
+  if (projectsRoot !== undefined) {
+    const result = validateProjectsRoot(projectsRoot)
+    if (result.ok) values.projectsRoot = result.value
+    else questions.push({ ...question("projectsRoot"), reason: result.reason })
+  }
+
+  for (const key of ["httpsPort", "httpPort", "fallbackHttpsPort", "fallbackHttpPort"] as const) {
+    const value = text(key)
+    if (value === undefined) continue
+    const result = validatePort(value)
+    if (result.ok) values[key] = result.value
+    else questions.push({ ...question(key), reason: result.reason })
+  }
+
+  const proxyPassword = raw.proxyPassword
+  if (proxyPassword !== undefined && proxyPassword !== null) {
+    const value = typeof proxyPassword === "string" ? proxyPassword : String(proxyPassword)
+    const result = validatePassword(value)
+    if (result.ok) {
+      if (result.value) values.proxyPassword = result.value
+    } else {
+      questions.push({ ...question("proxyPassword"), reason: result.reason })
+    }
+  }
+
+  const dockerNetwork = text("dockerNetwork")
+  if (dockerNetwork !== undefined && dockerNetwork.trim()) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(dockerNetwork.trim())) {
+      questions.push({
+        ...question("dockerNetwork"),
+        reason: "The name of the Docker network may only hold letters, digits, dots, hyphens and underscores.",
+      })
+    } else {
+      values.dockerNetwork = dockerNetwork.trim()
+    }
+  }
+
+  return { values, questions }
+}
+
+// -------------------------------------------------------------- the settings
+
+export type SetupMerge = {
+  /** The new content of the file of the machine. */
+  file: Record<string, unknown>
+  /** The settings of the machine after the merge. */
+  setup: SetupConfig
+  /** The keys that the merge added. */
+  changed: string[]
+  /** The keys that the human had already set and that stay as they are. */
+  kept: string[]
+}
+
+/**
+ * Merge the answers of the setup into the file of the machine.
+ *
+ * A key that the human has already set is never overwritten, a key that the
+ * plugin does not know stays untouched, and the file stays valid JSON.
+ */
+export function mergeSetupAnswers(file: unknown, answers: SetupAnswers): SetupMerge {
+  const base = { ...asRecord(file) }
+  const existing = { ...asRecord(base.setup) }
+  const setup: Record<string, unknown> = { ...existing }
+  const changed: string[] = []
+  const kept: string[] = []
+
+  for (const [key, value] of Object.entries(answers)) {
+    if (value === undefined) continue
+    const current = existing[key]
+    if (current !== undefined && current !== null) {
+      kept.push(key)
+      continue
+    }
+    setup[key] = value
+    changed.push(key)
+  }
+
+  base.setup = setup
+  return {
+    file: base,
+    setup: setup as SetupConfig,
+    changed,
+    kept,
+  }
+}
+
+/**
+ * Write the file of the machine.
+ *
+ * The old file is kept as a backup, and the new file replaces it in one
+ * step, so that a reader never sees half of it.
+ */
+export function writeMachineConfig(
+  path: string,
+  file: Record<string, unknown>,
+): { backup?: string; mode: number } {
+  const existingMode = existsSync(path) ? statSync(path).mode & 0o777 : undefined
+  const hasPassword = typeof asRecord(file.setup).proxyPassword === "string"
+  const mode = existingMode ?? (hasPassword ? 0o600 : 0o644)
+  mkdirSync(dirname(path), { recursive: true })
+  let backup: string | undefined
+  if (existsSync(path)) {
+    backup = `${path}.backup`
+    copyFileSync(path, backup)
+  }
+  const temporary = `${path}.tmp-${process.pid}`
+  writeFileSync(temporary, JSON.stringify(file, null, 2) + "\n", { mode })
+  renameSync(temporary, path)
+  chmodSync(path, mode)
+  return { ...(backup ? { backup } : {}), mode }
+}
+
+// ------------------------------------------------------------------- Docker
+
+export type DockerState = {
+  installed: boolean
+  running: boolean
+  version?: string
+  detail: string
+}
+
+/** The official installation of Docker. */
+export const DOCKER_INSTALL_COMMAND =
+  "curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh"
+
+/** Is Docker on the machine, and does its daemon answer? */
+export async function detectDocker(runner: CommandRunner = runShell): Promise<DockerState> {
+  const version = await runner("docker --version", { timeoutMs: 30_000 })
+  if (!version.ok) {
+    return {
+      installed: false,
+      running: false,
+      detail: "Docker is not on this machine.",
+    }
+  }
+  const info = await runner("docker info", { timeoutMs: 60_000 })
+  const text = version.output.trim()
+  if (!info.ok) {
+    return {
+      installed: true,
+      running: false,
+      ...(text ? { version: text } : {}),
+      detail: `Docker is installed (${text}), but its daemon does not answer: ${info.output.trim()}`,
+    }
+  }
+  return {
+    installed: true,
+    running: true,
+    ...(text ? { version: text } : {}),
+    detail: `Docker is installed and running (${text}).`,
+  }
+}
+
+/** Start the daemon of Docker and enable it, with systemd or with the service command. */
+export async function startDockerDaemon(
+  runner: CommandRunner = runShell,
+): Promise<{ ok: boolean; detail: string }> {
+  const systemd = await runner("systemctl enable --now docker", { timeoutMs: 180_000 })
+  if (systemd.ok) {
+    const info = await runner("docker info", { timeoutMs: 60_000 })
+    if (info.ok) {
+      return {
+        ok: true,
+        detail: "The daemon of Docker was started with systemd and enabled for every boot.",
+      }
+    }
+    return {
+      ok: false,
+      detail: `The daemon of Docker was started, but it does not answer yet: ${info.output.trim()}`,
+    }
+  }
+  const service = await runner("service docker start", { timeoutMs: 180_000 })
+  if (service.ok) {
+    const info = await runner("docker info", { timeoutMs: 60_000 })
+    if (info.ok) {
+      return { ok: true, detail: "The daemon of Docker was started with the service command." }
+    }
+    return {
+      ok: false,
+      detail: `The daemon of Docker was started, but it does not answer yet: ${info.output.trim()}`,
+    }
+  }
+  return {
+    ok: false,
+    detail:
+      "The daemon of Docker could not be started. Start it by hand with: sudo systemctl enable --now docker",
+  }
+}
+
+/** Install Docker with the official installation of Docker. */
+export async function installDockerOfficial(
+  runner: CommandRunner = runShell,
+  options: { uid?: number } = {},
+): Promise<{ ok: boolean; detail: string }> {
+  const uid = options.uid ?? process.getuid?.() ?? 0
+  if (uid !== 0) {
+    return {
+      ok: false,
+      detail: `The installation of Docker needs the root user. Run it by hand: sudo ${DOCKER_INSTALL_COMMAND}`,
+    }
+  }
+  const result = await runner(DOCKER_INSTALL_COMMAND, { timeoutMs: 900_000 })
+  if (!result.ok) {
+    return {
+      ok: false,
+      detail: `The official installation of Docker failed: ${result.output.trim()}`,
+    }
+  }
+  const state = await detectDocker(runner)
+  return { ok: state.running, detail: state.detail }
+}
+
+/** The Docker network of the previews. It is created when it is missing. */
+export async function ensureDockerNetwork(
+  network: string,
+  runner: CommandRunner = runShell,
+): Promise<{ ok: boolean; created: boolean; detail: string }> {
+  const inspect = await runner(`docker network inspect ${quoteArgument(network)}`, { timeoutMs: 60_000 })
+  if (inspect.ok) {
+    return {
+      ok: true,
+      created: false,
+      detail: `The Docker network ${network} is already there.`,
+    }
+  }
+  const create = await runner(`docker network create ${quoteArgument(network)}`, { timeoutMs: 120_000 })
+  if (!create.ok) {
+    return {
+      ok: false,
+      created: false,
+      detail: `The Docker network ${network} could not be created: ${create.output.trim()}`,
+    }
+  }
+  return { ok: true, created: true, detail: `The Docker network ${network} was created.` }
+}
+
+/** A value inside a shell command. */
+function quoteArgument(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+/** The first DNS server of the machine, when it can be read. */
+export function detectDnsServer(): string | undefined {
+  try {
+    const raw = readFileSync("/etc/resolv.conf", "utf8")
+    for (const line of raw.split("\n")) {
+      const match = /^\s*nameserver\s+(\S+)/.exec(line)
+      if (match?.[1]) return match[1]
+    }
+  } catch {
+    // The file of the resolver is not readable. The wizard asks the human.
+  }
+  return undefined
+}
+
+// -------------------------------------------------------------------- report
+
+/** The steps of the setup that need a confirmation of the human. */
+export const CONSENT_QUESTIONS: Record<keyof SetupConsent, string> = {
+  writeConfig: "May the answers be written into the configuration of the machine?",
+  installTrustStore:
+    "May the certificate of the machine be added to the trust store of the machine? It changes a file of the system.",
+  installDocker:
+    "May Docker be installed with the official installation of Docker? It needs the network and the root user.",
+  startDocker: "May the daemon of Docker be started and enabled?",
+}
+
+function outcome(action: string, ok: boolean, detail: string): SetupOutcome {
+  return { action, ok, detail }
+}
+
+/** The report of the setup, in words for the human. */
+export function formatSetupReport(report: SetupReport): string {
+  const lines: string[] = []
+  if (report.done.length > 0) {
+    lines.push("What was done:")
+    for (const entry of report.done) lines.push(`  - ${entry.action}: ${entry.detail}`)
+  }
+  if (report.skipped.length > 0) {
+    lines.push("What was kept as it is:")
+    for (const entry of report.skipped) lines.push(`  - ${entry.action}: ${entry.detail}`)
+  }
+  if (report.failed.length > 0) {
+    lines.push("What could not be done:")
+    for (const entry of report.failed) lines.push(`  - ${entry.action}: ${entry.detail}`)
+  }
+  if (report.questions.length > 0) {
+    lines.push("What is still missing:")
+    for (const question of report.questions) {
+      lines.push(`  - ${question.question}${question.reason ? ` (${question.reason})` : ""}`)
+    }
+  }
+  if (lines.length === 0) lines.push("The machine is already set up. Nothing changed.")
+  return lines.join("\n")
+}
+
+/**
+ * The whole setup of the machine.
+ *
+ * It reports what it did, what it skipped and what it could not do. A second
+ * run with the same answers changes nothing.
+ */
+export async function runMachineSetup(
+  answers: SetupAnswers,
+  options: SetupOptions = {},
+): Promise<SetupReport> {
+  const runner = options.runner ?? runShell
+  const configPath = options.configPath ?? GLOBAL_CONFIG_PATH
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const report: SetupReport = {
+    done: [],
+    skipped: [],
+    failed: [],
+    questions: [],
+    setup: {},
+  }
+
+  const allowed = async (action: keyof SetupConsent): Promise<boolean> => {
+    const preset = options.consent?.[action]
+    if (preset !== undefined) return preset
+    if (!options.confirm) return false
+    try {
+      return await options.confirm({ action, question: CONSENT_QUESTIONS[action] })
+    } catch {
+      // A question that cannot be asked is a question that is not confirmed.
+      return false
+    }
+  }
+
+  // 1. The answers, checked one by one.
+  const validation = validateAnswers(answers as Record<string, unknown>)
+  report.questions = validation.questions
+  if (validation.questions.length > 0) {
+    for (const question of validation.questions) {
+      report.failed.push(
+        outcome(
+          question.key,
+          false,
+          question.reason ?? `The answer for ${question.key} was not accepted.`,
+        ),
+      )
+    }
+    return report
+  }
+
+  // 2. The settings of the machine, merged into the file of the machine.
+  const file = readJsonFile(configPath)
+  const merge = mergeSetupAnswers(file, validation.values)
+  report.setup = merge.setup
+  if (merge.changed.length === 0) {
+    const kept = merge.kept.length > 0 ? ` (${merge.kept.join(", ")})` : ""
+    report.skipped.push(
+      outcome("configuration", true, `The settings of the machine are already there${kept}.`),
+    )
+  } else if (!(await allowed("writeConfig"))) {
+    report.failed.push(
+      outcome(
+        "configuration",
+        false,
+        "The settings of the machine were not written, because the change was not confirmed.",
+      ),
+    )
+    return report
+  } else {
+    const written = writeMachineConfig(configPath, merge.file)
+    report.done.push(
+      outcome(
+        "configuration",
+        true,
+        [
+          `The settings of the machine are in ${configPath}.`,
+          written.backup ? `The old file was kept as ${written.backup}.` : "",
+          `Added: ${merge.changed.join(", ")}.`,
+          merge.kept.length > 0 ? `Kept as they are: ${merge.kept.join(", ")}.` : "",
+        ]
+          .filter((line) => line.length > 0)
+          .join(" "),
+      ),
+    )
+  }
+
+  const domain = merge.setup.domain
+  const devDomain = devDomainOf(domain ?? "", merge.setup.devDomain)
+  const projectsRoot = merge.setup.projectsRoot
+  const dockerNetwork = merge.setup.dockerNetwork || DEFAULT_DOCKER_NETWORK
+
+  if (!domain) {
+    report.questions = missingSetupQuestions(merge.setup)
+    return report
+  }
+
+  // 3. The certificate authority of the machine.
+  try {
+    const authority = await ensureCertificateAuthority({
+      dir: join(stateDir, CA_DIR),
+      domain,
+      devDomain,
+      runner,
+    })
+    if (authority.created.length > 0) {
+      report.done.push(
+        outcome(
+          "certificate",
+          true,
+          `Created ${authority.created.join(" and ")}. It covers ${authority.names.join(", ")}.`,
+        ),
+      )
+    } else {
+      report.skipped.push(
+        outcome(
+          "certificate",
+          true,
+          `The certificate of the machine is already there and is valid until ${authority.expiresAt ?? "later"}.`,
+        ),
+      )
+    }
+
+    // 4. The trust store of the machine.
+    if (await allowed("installTrustStore")) {
+      const trust = await installTrustedCertificate({
+        certPath: authority.paths.caCert,
+        runner,
+      })
+      if (trust.ok) {
+        report.done.push(outcome("trust store", true, trust.detail))
+      } else {
+        report.failed.push(
+          outcome(
+            "trust store",
+            false,
+            [
+              trust.detail,
+              trust.manualSteps.length > 0 ? "Do it by hand:" : "",
+              ...trust.manualSteps.map((step) => `  ${step}`),
+            ]
+              .filter((line) => line.length > 0)
+              .join("\n"),
+          ),
+        )
+      }
+    } else {
+      report.skipped.push(
+        outcome(
+          "trust store",
+          true,
+          `The certificate was not added to the trust store of the machine. Without it every browser shows a warning.`,
+        ),
+      )
+    }
+  } catch (error) {
+    report.failed.push(
+      outcome(
+        "certificate",
+        false,
+        `The certificate of the machine could not be created: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    )
+  }
+
+  // 5. Docker.
+  const docker = await detectDocker(runner)
+  let dockerRunning = docker.running
+  if (!docker.installed) {
+    if (await allowed("installDocker")) {
+      const install = await installDockerOfficial(runner)
+      if (install.ok) {
+        report.done.push(outcome("docker", true, install.detail))
+        dockerRunning = true
+      } else {
+        report.failed.push(outcome("docker", false, install.detail))
+      }
+    } else {
+      report.skipped.push(
+        outcome(
+          "docker",
+          true,
+          `Docker is not on this machine. The official installation is one command away: ${DOCKER_INSTALL_COMMAND}`,
+        ),
+      )
+    }
+  } else if (!docker.running) {
+    if (await allowed("startDocker")) {
+      const started = await startDockerDaemon(runner)
+      if (started.ok) {
+        report.done.push(outcome("docker", true, started.detail))
+        dockerRunning = true
+      } else {
+        report.failed.push(outcome("docker", false, started.detail))
+      }
+    } else {
+      report.skipped.push(
+        outcome("docker", true, `${docker.detail} The daemon was not started, because it was not confirmed.`),
+      )
+    }
+  } else {
+    report.skipped.push(outcome("docker", true, docker.detail))
+  }
+
+  // 6. The folder of the projects.
+  if (projectsRoot) {
+    try {
+      mkdirSync(projectsRoot, { recursive: true })
+      report.done.push(outcome("projects root", true, `The folder ${projectsRoot} is there.`))
+    } catch (error) {
+      report.failed.push(
+        outcome(
+          "projects root",
+          false,
+          `The folder ${projectsRoot} could not be created: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+    }
+  }
+
+  // 7. The Docker network of the previews.
+  if (dockerRunning) {
+    const network = await ensureDockerNetwork(dockerNetwork, runner)
+    if (!network.ok) {
+      report.failed.push(outcome("docker network", false, network.detail))
+    } else if (network.created) {
+      report.done.push(outcome("docker network", true, network.detail))
+    } else {
+      report.skipped.push(outcome("docker network", true, network.detail))
+    }
+  }
+
+  report.questions = missingSetupQuestions(merge.setup)
+  return report
+}

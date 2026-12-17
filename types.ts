@@ -14,6 +14,8 @@ export type FlowSpec = {
   outOfScope?: string[]
   testCommand?: string
   notes?: string
+  /** The limits of this task. They win over the limits of the configuration. */
+  limits?: Partial<FlowLimits>
 }
 
 export type CheckConfig = {
@@ -24,10 +26,44 @@ export type CheckConfig = {
   timeoutMs?: number
 }
 
+/**
+ * The settings of the machine: the domain, the DNS server, the folder of the
+ * projects and the ports of the proxy. They live in the configuration of the
+ * machine, never in the repository.
+ */
+export type SetupConfig = {
+  /** The local domain of the machine, for example `local.test`. */
+  domain?: string
+  /** The domain of the development previews. It is `dev.<domain>` by default. */
+  devDomain?: string
+  /** The IP of the local DNS server that resolves the domain. */
+  dnsIp?: string
+  /** The folder that holds the projects of the machine. */
+  projectsRoot?: string
+  /** The port of the HTTPS proxy. */
+  httpsPort?: number
+  /** The port of the HTTP proxy. */
+  httpPort?: number
+  /** The port the proxy takes when the privileged HTTPS port cannot be bound. */
+  fallbackHttpsPort?: number
+  /** The port the proxy takes when the privileged HTTP port cannot be bound. */
+  fallbackHttpPort?: number
+  /** The password of the proxy. Without it the proxy is open. */
+  proxyPassword?: string
+  /** The Docker network of the previews. */
+  dockerNetwork?: string
+}
+
+export type FlowLimits = {
+  maxFixRounds: number
+  maxReviewRounds: number
+  stepTimeoutMs: number
+}
+
 export type FlowConfig = {
   test: { command?: string; timeoutMs: number; env: Record<string, string> }
   checks: CheckConfig[]
-  limits: { maxFixRounds: number; maxReviewRounds: number; stepTimeoutMs: number }
+  limits: FlowLimits
   worktree: { branchPrefix: string; directory?: string }
   merge: {
     enabled: boolean
@@ -38,6 +74,8 @@ export type FlowConfig = {
   models: { implementer?: string; reviewer?: string }
   sessions: { archiveOnFinish: boolean }
   progressUpdates: "milestones" | "off"
+  /** The settings of the machine. They come from the configuration of the machine. */
+  setup: SetupConfig
 }
 
 export type FlowState =
@@ -90,4 +128,55 @@ export type CheckOutcome = {
   ok: boolean
   severity: "error" | "warn"
   output: string
+}
+
+/** The kind of a preview: the production build or the development server. */
+export type RouteKind = "production" | "development"
+
+/** One preview server of one project, reachable under its own hostname. */
+export type PreviewRoute = {
+  project: string
+  kind: RouteKind
+  /** The port of the preview server on the machine. */
+  port: number
+  updatedAt: number
+}
+
+export type RouteRegistry = {
+  routes: PreviewRoute[]
+}
+
+/** One thing the setup of the machine did, did not do, or could not do. */
+export type SetupOutcome = {
+  action: string
+  ok: boolean
+  detail: string
+}
+
+export type SetupReport = {
+  done: SetupOutcome[]
+  skipped: SetupOutcome[]
+  failed: SetupOutcome[]
+  questions: SetupQuestion[]
+  setup: SetupConfig
+}
+
+/** A setting of the machine that is still missing, with the question to ask. */
+export type SetupQuestion = {
+  key: keyof SetupConfig
+  question: string
+  example: string
+  required: boolean
+  /** Why the answer was not accepted, when it was not accepted. */
+  reason?: string
+}
+
+export type ProxyStatus = {
+  running: boolean
+  httpPort?: number
+  httpsPort?: number
+  /** True when the proxy had to take a fallback port. */
+  fallback: boolean
+  errors: string[]
+  notes: string[]
 }

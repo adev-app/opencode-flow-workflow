@@ -5,6 +5,26 @@ const MAX_OUTPUT = 40_000
 const HEAD = 24_000
 const TAIL = 12_000
 
+/**
+ * A command that runs outside of the plugin: git, openssl, docker.
+ *
+ * The machine setup takes the runner as an argument, so that the tests can
+ * replace it and never touch the machine they run on.
+ */
+export type CommandRunner = (
+  command: string,
+  options?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> },
+) => Promise<CommandResult>
+
+/** The runner that runs the commands for real. */
+export const runShell: CommandRunner = async (command, options) =>
+  runCommand({
+    command,
+    cwd: options?.cwd ?? process.cwd(),
+    timeoutMs: options?.timeoutMs,
+    env: options?.env,
+  })
+
 /** Keep the head and the tail of a long output; the middle is noise. */
 export function truncate(text: string, max = MAX_OUTPUT): string {
   if (text.length <= max) return text
