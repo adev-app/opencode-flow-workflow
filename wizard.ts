@@ -1,11 +1,14 @@
 import { createInterface, type Interface } from "node:readline"
 import { Writable } from "node:stream"
 import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
+import { startDetachedMachineProxy } from "./proxy.ts"
 import type { CommandRunner } from "./runner.ts"
 import {
   SETUP_QUESTIONS,
   devDomainOf,
   detectDnsServer,
+  missingSetupQuestions,
+  proposeProjectsRoot,
   runMachineSetup,
   validateDomain,
   validateDnsIp,
@@ -35,6 +38,20 @@ export type WizardOptions = {
   /** The state directory of the machine. */
   stateDir?: string
   runner?: CommandRunner
+  /** The function that asks the DNS server. The tests replace it. */
+  resolveDns?: (server: string, name: string) => Promise<string[]>
+  /** The addresses of the machine. They are found when they are not given. */
+  machineIps?: string[]
+  /**
+   * Start the proxy of the machine when the setup is complete.
+   *
+   * The wizard is a program of its own, so the proxy it starts runs in a
+   * process of its own. The tests replace it.
+   */
+  startProxy?: (options: { stateDir: string; configPath: string }) => Promise<{
+    started: boolean
+    detail: string
+  }>
 }
 
 /**
@@ -155,7 +172,7 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     const dnsIp = await askValidated(reader, output, SETUP_QUESTIONS[1]!, dnsDefault, validateDnsIp)
     if (dnsIp) answers.dnsIp = dnsIp
 
-    const rootDefault = setup.projectsRoot ?? `${process.env.HOME ?? ""}/projects`
+    const rootDefault = proposeProjectsRoot({ current: setup.projectsRoot })
     const projectsRoot = await askValidated(
       reader,
       output,
@@ -221,6 +238,7 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
             detail: "Nothing was changed, because the settings were not confirmed.",
           },
         ],
+        warnings: [],
         questions: [],
         setup,
       }
@@ -232,15 +250,51 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       // The human has already confirmed the settings with the question
       // above. The steps that change the machine still ask again.
       consent: { writeConfig: true },
+      // An answer that is different from the one that is already there is a
+      // change the human asked for. A key is never overwritten silently.
+      overwrite: changedKeys(setup, answers),
       ...(options.runner ? { runner: options.runner } : {}),
+      ...(options.resolveDns ? { resolveDns: options.resolveDns } : {}),
+      ...(options.machineIps ? { machineIps: options.machineIps } : {}),
       confirm: async (request) => {
         const answer = await askYesNo(reader, output, request.question)
         output.write("\n")
         return answer
       },
     }
-    return await runMachineSetup(answers, setupOptions)
+    const report = await runMachineSetup(answers, setupOptions)
+
+    // The proxy of the machine starts as soon as the setup is complete. The
+    // plugin does not have to be reloaded for it.
+    if (missingSetupQuestions(report.setup).length === 0) {
+      const startProxy = options.startProxy ?? startDetachedMachineProxy
+      const proxy = await startProxy({ stateDir, configPath })
+      if (proxy.started) {
+        report.done.push({ action: "proxy", ok: true, detail: proxy.detail })
+      } else {
+        report.failed.push({ action: "proxy", ok: false, detail: proxy.detail })
+      }
+    }
+    return report
   } finally {
     interface_.close()
   }
+}
+
+/**
+ * The keys whose answer is different from the one that is already there.
+ *
+ * They are the keys the human asked to change. The merge only writes them
+ * when the answer is really different.
+ */
+export function changedKeys(setup: SetupConfig, answers: SetupAnswers): string[] {
+  const changed: string[] = []
+  for (const [key, value] of Object.entries(answers)) {
+    if (value === undefined) continue
+    const current = setup[key as keyof SetupConfig]
+    if (current === undefined || current === null) continue
+    if (JSON.stringify(current) === JSON.stringify(value)) continue
+    changed.push(key)
+  }
+  return changed
 }

@@ -1,9 +1,31 @@
 import { Readable, Writable } from "node:stream"
-import { existsSync, mkdtempSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { runWizard } from "../wizard.ts"
+import { changedKeys, runWizard } from "../wizard.ts"
+
+/** A DNS server that knows the domain and points it at the machine. */
+async function resolveDns(server: string, name: string): Promise<string[]> {
+  if (name.endsWith(".local.test") || name === "local.test") return ["10.10.10.20"]
+  throw new Error(`The name ${name} does not exist.`)
+}
+
+/** The proxy of the machine, without a process of its own. */
+async function startProxy(): Promise<{ started: boolean; detail: string }> {
+  return { started: true, detail: "The proxy of the machine runs in the process 4242." }
+}
+
+function sink(): { stream: Writable; text: () => string } {
+  let output = ""
+  const stream = new Writable({
+    write(chunk, _encoding, callback) {
+      output += chunk.toString()
+      callback()
+    },
+  })
+  return { stream, text: () => output }
+}
 
 describe("the guided setup of the machine", () => {
   it("asks for the answers, writes them and creates the certificate", async () => {
@@ -14,24 +36,21 @@ describe("the guided setup of the machine", () => {
 
     const answers = ["local.test", "127.0.0.1", projectsRoot, "443", "80", "secret-password", "y", "n", "n"]
     const input = Readable.from(answers.map((answer) => `${answer}\n`))
-    let output = ""
-    const sink = new Writable({
-      write(chunk, _encoding, callback) {
-        output += chunk.toString()
-        callback()
-      },
-    })
+    const { stream, text } = sink()
 
     const report = await runWizard({
       input: input as unknown as NodeJS.ReadableStream,
-      output: sink as unknown as NodeJS.WritableStream,
+      output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir,
+      resolveDns,
+      machineIps: ["10.10.10.20"],
+      startProxy,
     })
 
-    expect(output).toContain("The local domain of the machine")
-    expect(output).toContain("The IP of the local DNS server")
-    expect(output).toContain("The folder that holds the projects")
+    expect(text()).toContain("The local domain of the machine")
+    expect(text()).toContain("The IP of the local DNS server")
+    expect(text()).toContain("The folder that holds the projects")
 
     const config = JSON.parse(readFileSync(configPath, "utf8")) as {
       setup: { domain: string; dnsIp: string; projectsRoot: string; proxyPassword: string }
@@ -50,22 +69,19 @@ describe("the guided setup of the machine", () => {
     const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
     const answers = ["not a domain", "local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
     const input = Readable.from(answers.map((answer) => `${answer}\n`))
-    let output = ""
-    const sink = new Writable({
-      write(chunk, _encoding, callback) {
-        output += chunk.toString()
-        callback()
-      },
-    })
+    const { stream, text } = sink()
 
     await runWizard({
       input: input as unknown as NodeJS.ReadableStream,
-      output: sink as unknown as NodeJS.WritableStream,
+      output: stream as unknown as NodeJS.WritableStream,
       configPath: join(directory, "flow.json"),
       stateDir: join(directory, "state"),
+      resolveDns,
+      machineIps: ["10.10.10.20"],
+      startProxy,
     })
 
-    expect(output).toContain("at least two parts")
+    expect(text()).toContain("at least two parts")
     const config = JSON.parse(readFileSync(join(directory, "flow.json"), "utf8")) as {
       setup: { domain: string; proxyPassword?: string }
     }
@@ -81,21 +97,94 @@ describe("the guided setup of the machine", () => {
     const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
     for (const answers of [first, first]) {
       const input = Readable.from(answers.map((answer) => `${answer}\n`))
-      const sink = new Writable({
-        write(_chunk, _encoding, callback) {
-          callback()
-        },
-      })
+      const { stream } = sink()
       await runWizard({
         input: input as unknown as NodeJS.ReadableStream,
-        output: sink as unknown as NodeJS.WritableStream,
+        output: stream as unknown as NodeJS.WritableStream,
         configPath,
         stateDir,
+        resolveDns,
+        machineIps: ["10.10.10.20"],
+        startProxy,
       })
     }
 
     const config = JSON.parse(readFileSync(configPath, "utf8")) as { setup: Record<string, unknown> }
     expect(Object.keys(config.setup).length).toBe(5)
     expect(existsSync(join(stateDir, "ca", "ca.crt"))).toBe(true)
+  })
+
+  it("changes an answer that is already there when the human asks for it", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    writeFileSync(
+      configPath,
+      JSON.stringify({ setup: { domain: "old.test", dnsIp: "127.0.0.1", projectsRoot: "/tmp" } }, null, 2),
+    )
+
+    const answers = ["new.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      resolveDns,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { domain: string; dnsIp: string }
+    }
+    expect(config.setup.domain).toBe("new.test")
+    // The keys that the human did not touch stay as they are.
+    expect(config.setup.dnsIp).toBe("127.0.0.1")
+  })
+
+  it("names the keys whose answer changed", () => {
+    expect(changedKeys({ domain: "old.test", dnsIp: "127.0.0.1" }, { domain: "new.test" })).toEqual([
+      "domain",
+    ])
+    expect(changedKeys({ domain: "old.test" }, { domain: "old.test" })).toEqual([])
+    expect(changedKeys({ domain: "old.test" }, { dnsIp: "127.0.0.1" })).toEqual([])
+  })
+
+  it("says what is missing in the local DNS", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const answers = [
+      "local.test",
+      "10.10.10.11",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath: join(directory, "flow.json"),
+      stateDir: join(directory, "state"),
+      // The DNS server knows nothing about the domain.
+      resolveDns: async () => {
+        throw new Error("The name does not exist.")
+      },
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const dns = report.warnings.find((warning) => warning.action === "dns")
+    expect(dns).toBeTruthy()
+    expect(dns?.detail).toContain("*.local.test")
+    expect(dns?.detail).toContain("10.10.10.20")
   })
 })

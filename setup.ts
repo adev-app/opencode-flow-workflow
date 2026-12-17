@@ -3,6 +3,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { ensureCertificateAuthority, installTrustedCertificate } from "./ca.ts"
 import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
+import { checkLocalDns } from "./dns.ts"
 import { runShell, type CommandRunner } from "./runner.ts"
 import type { SetupConfig, SetupOutcome, SetupQuestion, SetupReport } from "./types.ts"
 
@@ -44,6 +45,17 @@ export type SetupOptions = {
   consent?: SetupConsent
   /** Ask the human when a step of the setup needs a confirmation. */
   confirm?: (request: { action: keyof SetupConsent; question: string }) => Promise<boolean>
+  /**
+   * The keys that the human asked to change.
+   *
+   * A key that is not named here is never overwritten, even when an answer
+   * for it comes in.
+   */
+  overwrite?: string[]
+  /** The function that asks the DNS server. The tests replace it. */
+  resolveDns?: (server: string, name: string) => Promise<string[]>
+  /** The addresses of the machine. They are found when they are not given. */
+  machineIps?: string[]
 }
 
 /** The questions of the setup, in the order in which they are asked. */
@@ -223,6 +235,40 @@ export function validateProjectsRoot(input: string): Validation<string> {
   return { ok: true, value }
 }
 
+/** Can the folder be created? The folder itself may not be there yet. */
+export function canCreateDirectory(path: string): boolean {
+  let existing = path
+  while (!existsSync(existing)) {
+    const parent = dirname(existing)
+    if (parent === existing) break
+    existing = parent
+  }
+  try {
+    accessSync(existing, constants.W_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The folder that the wizard proposes for the projects.
+ *
+ * `/srv/projects` is the folder of a machine that holds the projects of
+ * several people, and `~/projects` is the folder of the machine of one
+ * human. The proposal is only a default: the answer of the human wins.
+ */
+export function proposeProjectsRoot(
+  options: { current?: string; home?: string; canCreate?: (path: string) => boolean } = {},
+): string {
+  const current = options.current?.trim()
+  if (current) return current
+  const shared = "/srv/projects"
+  const canCreate = options.canCreate ?? canCreateDirectory
+  if (canCreate(shared)) return shared
+  return join(options.home ?? homedir(), "projects")
+}
+
 /** A port of the proxy: a number between 1 and 65535. */
 export function validatePort(input: string | number): Validation<number> {
   const text = typeof input === "number" ? String(input) : input.trim()
@@ -361,20 +407,32 @@ export type SetupMerge = {
  *
  * A key that the human has already set is never overwritten, a key that the
  * plugin does not know stays untouched, and the file stays valid JSON.
+ *
+ * A key that is named in `overwrite` is the one the human asked to change.
+ * The answer still has to be different, so that a setup that runs twice with
+ * the same answers changes nothing.
  */
-export function mergeSetupAnswers(file: unknown, answers: SetupAnswers): SetupMerge {
+export function mergeSetupAnswers(
+  file: unknown,
+  answers: SetupAnswers,
+  options: { overwrite?: string[] } = {},
+): SetupMerge {
   const base = { ...asRecord(file) }
   const existing = { ...asRecord(base.setup) }
   const setup: Record<string, unknown> = { ...existing }
   const changed: string[] = []
   const kept: string[] = []
+  const overwrite = new Set(options.overwrite ?? [])
 
   for (const [key, value] of Object.entries(answers)) {
     if (value === undefined) continue
     const current = existing[key]
     if (current !== undefined && current !== null) {
-      kept.push(key)
-      continue
+      const same = JSON.stringify(current) === JSON.stringify(value)
+      if (same || !overwrite.has(key)) {
+        kept.push(key)
+        continue
+      }
     }
     setup[key] = value
     changed.push(key)
@@ -585,6 +643,10 @@ export function formatSetupReport(report: SetupReport): string {
     lines.push("What was kept as it is:")
     for (const entry of report.skipped) lines.push(`  - ${entry.action}: ${entry.detail}`)
   }
+  if (report.warnings.length > 0) {
+    lines.push("What should be looked at:")
+    for (const entry of report.warnings) lines.push(`  - ${entry.action}: ${entry.detail}`)
+  }
   if (report.failed.length > 0) {
     lines.push("What could not be done:")
     for (const entry of report.failed) lines.push(`  - ${entry.action}: ${entry.detail}`)
@@ -616,6 +678,7 @@ export async function runMachineSetup(
     done: [],
     skipped: [],
     failed: [],
+    warnings: [],
     questions: [],
     setup: {},
   }
@@ -650,7 +713,9 @@ export async function runMachineSetup(
 
   // 2. The settings of the machine, merged into the file of the machine.
   const file = readJsonFile(configPath)
-  const merge = mergeSetupAnswers(file, validation.values)
+  const merge = mergeSetupAnswers(file, validation.values, {
+    ...(options.overwrite ? { overwrite: options.overwrite } : {}),
+  })
   report.setup = merge.setup
   if (merge.changed.length === 0) {
     const kept = merge.kept.length > 0 ? ` (${merge.kept.join(", ")})` : ""
@@ -675,7 +740,7 @@ export async function runMachineSetup(
         [
           `The settings of the machine are in ${configPath}.`,
           written.backup ? `The old file was kept as ${written.backup}.` : "",
-          `Added: ${merge.changed.join(", ")}.`,
+          `Set: ${merge.changed.join(", ")}.`,
           merge.kept.length > 0 ? `Kept as they are: ${merge.kept.join(", ")}.` : "",
         ]
           .filter((line) => line.length > 0)
@@ -826,6 +891,36 @@ export async function runMachineSetup(
       report.done.push(outcome("docker network", true, network.detail))
     } else {
       report.skipped.push(outcome("docker network", true, network.detail))
+    }
+  }
+
+  // 8. The local DNS. The previews are only reachable by their hostname
+  // when the DNS of the machine points those names at the machine.
+  const dnsIp = merge.setup.dnsIp
+  if (domain && dnsIp) {
+    const check = await checkLocalDns({
+      domain,
+      dnsIp,
+      ...(options.machineIps ? { machineIps: options.machineIps } : {}),
+      ...(options.resolveDns ? { resolve: options.resolveDns } : {}),
+    })
+    if (check.ok) {
+      report.done.push(
+        outcome(
+          "dns",
+          true,
+          `The DNS server ${dnsIp} points ${domain} and the hosts under it at this machine.`,
+        ),
+      )
+    } else {
+      report.warnings.push(
+        outcome(
+          "dns",
+          false,
+          check.instruction ??
+            `The DNS server ${dnsIp} does not point ${domain} at this machine.`,
+        ),
+      )
     }
   }
 
