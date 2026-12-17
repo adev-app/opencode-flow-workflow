@@ -124,6 +124,23 @@ async function versionOf(
   return { ok: true, detail: first }
 }
 
+/**
+ * The user id of the machine.
+ *
+ * The command of the machine says who runs the wizard: the tests give a
+ * runner of their own, so that the questions do not depend on the machine
+ * that runs them. A machine that cannot say it is a machine of the user of
+ * the process.
+ */
+export async function machineUserId(runner: CommandRunner = runShell): Promise<number> {
+  const result = await runner("id -u", { timeoutMs: 30_000 })
+  if (result.ok) {
+    const uid = Number.parseInt(result.output.trim(), 10)
+    if (Number.isInteger(uid) && uid >= 0) return uid
+  }
+  return process.getuid?.() ?? 0
+}
+
 /** Does this version of Node understand TypeScript without a flag? */
 export function nodeUnderstandsTypescript(version: string): boolean {
   const match = /^v?(\d+)\.(\d+)/.exec(version.trim())
@@ -175,7 +192,7 @@ export async function checkRequirements(
   options: { uid?: number; distribution?: Distribution } = {},
 ): Promise<RequirementCheck[]> {
   const distribution = options.distribution ?? detectDistribution()
-  const uid = options.uid ?? process.getuid?.() ?? 0
+  const uid = options.uid ?? (await machineUserId(runner))
   const checks: RequirementCheck[] = []
 
   const git = await versionOf(runner, REQUIREMENT_COMMANDS.git)

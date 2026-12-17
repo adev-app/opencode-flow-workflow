@@ -71,8 +71,10 @@ A yes runs the installation of the vendor: the official installation of
 Docker, and the official script of Node. The wizard never runs the package
 manager of the distribution: the command of the distribution is printed for
 the human instead. A no leaves the machine as it is, and the wizard says what
-it cannot do without the thing. The answers are remembered in the state
-directory of the machine, so a second run does not ask again.
+it cannot do without the thing. The root user cannot be installed at all: it
+gets a question all the same, and the wizard says what it cannot do without
+it. The answers are remembered in the state directory of the machine, so a
+second run does not ask again.
 
 Then the wizard asks the questions of the setup:
 

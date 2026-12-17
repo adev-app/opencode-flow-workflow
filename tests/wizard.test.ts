@@ -46,6 +46,8 @@ function machineRunner(options: {
   missing?: string[]
   /** The web server of the machine does not answer. */
   withoutWebServer?: boolean
+  /** The user that runs the wizard. The root user by default. */
+  uid?: number
 } = {}): CommandRunner {
   const github =
     options.github ?? githubAnswer(JSON.stringify({ login: "my-user" }), 200, { "x-oauth-scopes": "repo, read:org" })
@@ -59,6 +61,7 @@ function machineRunner(options: {
   })
   return async (command, options_) => {
     if (missing.has(command)) return absent(command)
+    if (command === "id -u") return found(String(options.uid ?? 0))
     if (command === "git --version") return found("git version 2.43.0")
     if (command === "openssl version") return found("OpenSSL 3.0.13 27 Jan 2024")
     if (command === "curl --version") return found("curl 8.5.0")
@@ -1107,6 +1110,56 @@ describe("the requirements of the machine", () => {
     expect(report.failed.length).toBe(0)
     const git = report.skipped.find((entry) => entry.action === "requirement git")
     expect(git?.detail).toContain("was not installed")
+  })
+
+  it("asks about the root user when the wizard does not run as the root user", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      // The requirements of the machine come first: Docker and the root
+      // user are missing.
+      "n",
+      "n",
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = inputFrom(answers, { requirements: [] })
+    const { stream, text } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineRunner({ uid: 1000 }),
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    // The root user is named with what the machine cannot do without it.
+    expect(text()).toContain("the root user is missing")
+    expect(text()).toContain("80 and 443")
+    // And it gets a question of its own.
+    expect(text()).toContain("May the wizard run as the root user?")
+
+    // The wizard says what it cannot do without the root user.
+    const root = report.skipped.find((entry) => entry.action === "requirement root user")
+    expect(root?.detail).toContain("80 and 443")
+    expect(root?.detail).toContain("sudo bash install.sh --wizard")
+    expect(report.failed.length).toBe(0)
   })
 
   it("does not ask again about a thing that the human said no to", async () => {

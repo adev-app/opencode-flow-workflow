@@ -19,6 +19,7 @@ import {
   checkRequirements,
   describeRequirement,
   installNodeOfficial,
+  machineUserId,
   readRequirementAnswers,
   rememberRequirementAnswer,
   type RequirementCheck,
@@ -307,9 +308,10 @@ type RequirementOutcome = {
 async function installRequirement(
   check: RequirementCheck,
   runner: CommandRunner,
+  uid: number,
 ): Promise<{ ok: boolean; detail: string }> {
-  if (check.key === "docker") return installDockerOfficial(runner)
-  if (check.key === "typescript") return installNodeOfficial(runner)
+  if (check.key === "docker") return installDockerOfficial(runner, { uid })
+  if (check.key === "typescript") return installNodeOfficial(runner, { uid })
   return {
     ok: false,
     detail: `The wizard does not install ${check.name} by itself. ${check.manualSteps.join(" ")}`,
@@ -327,9 +329,9 @@ async function installRequirement(
 async function askRequirements(
   reader: Reader,
   output: NodeJS.WritableStream,
-  options: { runner: CommandRunner; stateDir: string },
+  options: { runner: CommandRunner; stateDir: string; uid: number },
 ): Promise<RequirementOutcome[]> {
-  const checks = await checkRequirements(options.runner)
+  const checks = await checkRequirements(options.runner, { uid: options.uid })
   const missing = checks.filter((check) => !check.present)
   const outcomes: RequirementOutcome[] = []
   if (missing.length === 0) return outcomes
@@ -343,36 +345,36 @@ async function askRequirements(
   const remembered = readRequirementAnswers(options.stateDir)
   for (const check of missing) {
     const known = remembered[check.key]
-    if (check.install === "none") {
-      // The root user cannot be installed: the wizard says what it cannot do
-      // without it.
-      outcomes.push({
-        key: check.key,
-        status: "skipped",
-        detail: `${check.name} is missing. ${check.purpose}. ${check.manualSteps.join(" ")}`,
-      })
-      continue
-    }
-    if (known?.answer === "no") {
-      outcomes.push({
-        key: check.key,
-        status: "skipped",
-        detail: `${check.name} was not installed: the human said no${known.at ? ` on ${known.at}` : ""}. ${check.purpose}.`,
-      })
-      continue
-    }
-    if (!known) {
+    // Every missing thing gets a question of its own. The answer of the
+    // human is remembered, so that a second run does not ask again.
+    let answer = known?.answer
+    if (!answer) {
       const yes = await askYesNo(reader, output, check.question)
       output.write("\n")
-      rememberRequirementAnswer(options.stateDir, check.key, yes ? "yes" : "no")
-      if (!yes) {
-        outcomes.push({
-          key: check.key,
-          status: "skipped",
-          detail: `${check.name} was not installed. ${check.purpose}.`,
-        })
-        continue
-      }
+      answer = yes ? "yes" : "no"
+      rememberRequirementAnswer(options.stateDir, check.key, answer)
+    }
+    if (answer === "no") {
+      // The human says no: the machine stays as it is, and the wizard says
+      // what it cannot do without the thing. A thing that cannot be
+      // installed at all keeps its steps: the human may want it later.
+      const steps = check.install === "none" ? ` ${check.manualSteps.join(" ")}` : ""
+      outcomes.push({
+        key: check.key,
+        status: "skipped",
+        detail: `${check.name} was not installed: the human said no${known?.at ? ` on ${known.at}` : ""}. ${check.purpose}.${steps}`,
+      })
+      continue
+    }
+    if (check.install === "none") {
+      // The root user cannot be installed: the wizard says what it cannot do
+      // without it, and how to have it.
+      outcomes.push({
+        key: check.key,
+        status: "skipped",
+        detail: `The wizard cannot install ${check.name} by itself. ${check.purpose}. ${check.manualSteps.join(" ")}`,
+      })
+      continue
     }
     if (check.install === "manual") {
       // The wizard never runs the package manager of the distribution: it
@@ -384,7 +386,7 @@ async function askRequirements(
       })
       continue
     }
-    const install = await installRequirement(check, options.runner)
+    const install = await installRequirement(check, options.runner, options.uid)
     outcomes.push({
       key: check.key,
       status: install.ok ? "installed" : "failed",
@@ -438,7 +440,8 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
   try {
     // The requirements of the machine come before the first question: the
     // human hears about a missing tool before the questions of the setup.
-    const requirements = await askRequirements(reader, output, { runner, stateDir })
+    const uid = await machineUserId(runner)
+    const requirements = await askRequirements(reader, output, { runner, stateDir, uid })
 
     const domain = await askValidated(reader, output, SETUP_QUESTIONS[0]!, setup.domain, validateDomain)
     if (domain) answers.domain = domain

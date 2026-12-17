@@ -264,8 +264,8 @@ May Docker be installed with the official installation of Docker? [y/N]: y
   the human instead.
 - A no leaves the machine as it is, and the report says what the wizard
   cannot do without the thing.
-- The root user cannot be installed: the wizard says what it cannot do
-  without it, and how to have it.
+- The root user cannot be installed: it gets a question all the same, and the
+  wizard says what it cannot do without it, and how to have it.
 - The answers are remembered in `~/.local/state/opencode/flow/requirements.json`,
   outside of every repository. A second run of the wizard does not ask again.
 
