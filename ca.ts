@@ -275,8 +275,17 @@ async function trustStoreOfMachine(
   if (trust.ok) return UPDATE_CA_TRUST_STORE
   const certificates = await runner("command -v update-ca-certificates", { timeoutMs: 30_000 })
   if (certificates.ok) return updateCaCertificatesTrustStore(distribution)
+  // The machine has neither command: the steps of the human do not name a
+  // command that is not there.
   const store = trustStoreOf(distribution)
-  return { anchors: store.anchors, manualSteps: store.manualSteps }
+  if (!store.refresh) return { anchors: store.anchors, manualSteps: store.manualSteps }
+  return {
+    anchors: store.anchors,
+    manualSteps: (certPath) => [
+      `sudo cp ${certPath} ${join(store.anchors, "flow-local-ca.crt")}`,
+      "Then refresh the trust store of your distribution with the command of your distribution.",
+    ],
+  }
 }
 
 /**
@@ -342,7 +351,7 @@ export async function installTrustedCertificate(options: {
       method: "none",
       detail:
         "This machine has no command that refreshes the trust store (neither update-ca-certificates nor update-ca-trust).",
-      manualSteps,
+      manualSteps: store.manualSteps(options.certPath),
     }
   }
 

@@ -139,6 +139,20 @@ export function updateCaCertificatesTrustStore(distribution: Distribution | unde
 }
 
 /**
+ * The trust store of a distribution that the wizard does not know.
+ *
+ * The wizard does not know the command that refreshes it, so the steps of the
+ * human say what to do and let the distribution answer.
+ */
+export const UNKNOWN_TRUST_STORE: TrustStore = {
+  anchors: "/usr/local/share/ca-certificates",
+  manualSteps: (certPath) => [
+    `sudo cp ${certPath} /usr/local/share/ca-certificates/flow-local-ca.crt`,
+    "Then refresh the trust store of your distribution with the command of your distribution.",
+  ],
+}
+
+/**
  * The trust store of a distribution.
  *
  * It is the store of the family, and not the one of the machine: the wizard
@@ -162,9 +176,10 @@ export function trustStoreOf(distribution: Distribution | undefined): TrustStore
         ],
       }
     case "debian":
+      return updateCaCertificatesTrustStore(distribution)
     case "other":
     case undefined:
-      return updateCaCertificatesTrustStore(distribution)
+      return UNKNOWN_TRUST_STORE
   }
 }
 

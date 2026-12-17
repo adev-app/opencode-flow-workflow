@@ -175,4 +175,27 @@ describe("the certificate authority of the machine", () => {
     expect(trust.manualSteps.length).toBeGreaterThan(0)
     expect(trust.manualSteps.join(" ")).toContain("trust extract-compat")
   })
+
+  it("prints the steps of a distribution that the wizard does not know", async () => {
+    const runner: CommandRunner = async (command) => {
+      if (command.startsWith("command -v")) {
+        return { ok: false, exitCode: 1, output: "", timedOut: false }
+      }
+      return { ok: true, exitCode: 0, output: "", timedOut: false }
+    }
+
+    const trust = await installTrustedCertificate({
+      certPath: "/tmp/flow-ca.crt",
+      runner,
+      uid: 0,
+      platform: "linux",
+      distribution: { name: "Some Linux", id: "some-linux", family: "other" },
+    })
+
+    expect(trust.ok).toBe(false)
+    expect(trust.method).toBe("none")
+    // The steps do not name a command that the machine does not have.
+    expect(trust.manualSteps.join(" ")).not.toContain("update-ca-certificates")
+    expect(trust.manualSteps.join(" ")).toContain("sudo cp /tmp/flow-ca.crt")
+  })
 })
