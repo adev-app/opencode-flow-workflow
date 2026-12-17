@@ -13,10 +13,13 @@ import {
   previewContextFor,
   previewEnv,
   projectNameOf,
+  readPreviewRecord,
+  removeUnusedPreviewImages,
   stackWithOverride,
   startPreview,
   stopPreview,
   waitForReady,
+  writePreviewRecord,
 } from "../preview.ts"
 import { loadRoutes } from "../routes.ts"
 import type { CommandRunner } from "../runner.ts"
@@ -491,6 +494,154 @@ describe("the preview of a project", () => {
     expect(build).toBeTruthy()
     expect(build).toContain(`--file '${join(directory, "Dockerfile")}'`)
     expect(existsSync(join(directory, "Dockerfile"))).toBe(true)
+  })
+})
+
+describe("the images of the previews", () => {
+  /** A preview of a project, with the state directory of the machine. */
+  async function startADevelopmentPreview(options: {
+    stateDir: string
+    runner: CommandRunner
+    port: number
+  }): Promise<void> {
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "next build" } }),
+    })
+    await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir: options.stateDir,
+      runner: options.runner,
+      port: options.port,
+    })
+  }
+
+  it("removes the image of the previous preview when it builds a new one", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const { runner, calls } = stubbedDocker()
+
+    await startADevelopmentPreview({ stateDir, runner, port: server.port })
+    const previous = readPreviewRecord(stateDir, "my-app", "development")
+    const image = previous?.image ?? ""
+    expect(image).not.toBe("")
+
+    // The preview of the project is built again: it replaces the previous
+    // one, and the image of the previous one goes with it.
+    await startADevelopmentPreview({ stateDir, runner, port: server.port })
+
+    expect(calls).toContain(`docker image rm '${image}'`)
+    const current = readPreviewRecord(stateDir, "my-app", "development")
+    expect(current?.image).not.toBe(image)
+  })
+
+  it("removes the image of the preview when the preview ends", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const { runner, calls } = stubbedDocker()
+
+    await startADevelopmentPreview({ stateDir, runner, port: server.port })
+    const record = readPreviewRecord(stateDir, "my-app", "development")
+    const image = record?.image ?? ""
+    expect(image).not.toBe("")
+
+    await stopPreview({ project: "my-app", kind: "development", stateDir, runner })
+
+    expect(calls).toContain(`docker image rm '${image}'`)
+  })
+
+  it("keeps the image of a preview that another preview uses", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const { runner, calls } = stubbedDocker()
+
+    await startADevelopmentPreview({ stateDir, runner, port: server.port })
+    const record = readPreviewRecord(stateDir, "my-app", "development")
+    const image = record?.image ?? ""
+    expect(image).not.toBe("")
+
+    // The production preview of the project runs the same image.
+    writePreviewRecord(stateDir, {
+      project: "my-app",
+      kind: "production",
+      container: containerNameOf("my-app", "production"),
+      image,
+      port: server.port,
+      host: `my-app.${DOMAIN}`,
+      updatedAt: Date.now(),
+    })
+
+    await stopPreview({ project: "my-app", kind: "development", stateDir, runner })
+
+    expect(calls).not.toContain(`docker image rm '${image}'`)
+  })
+
+  it("removes the images of the previews that no preview uses any more", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    writePreviewRecord(stateDir, {
+      project: "my-app",
+      kind: "development",
+      container: containerNameOf("my-app", "development"),
+      image: "flow-preview/my-app-development:1",
+      port: 3000,
+      host: `my-app.${DEV_DOMAIN}`,
+      updatedAt: Date.now(),
+    })
+    const { runner, calls } = stubbedDocker({
+      "docker images": {
+        ok: true,
+        exitCode: 0,
+        output: [
+          "flow-preview/my-app-development:1",
+          "flow-preview/old-app-production:2",
+          "node:22-alpine",
+          "<none>:<none>",
+        ].join("\n"),
+        timedOut: false,
+      },
+    })
+
+    const removed = await removeUnusedPreviewImages({ stateDir, runner })
+
+    expect(removed).toEqual(["flow-preview/old-app-production:2"])
+    expect(calls).toContain("docker image rm 'flow-preview/old-app-production:2'")
+    // The image that a preview uses stays, and the images of the other
+    // things of the machine are never touched.
+    expect(calls).not.toContain("docker image rm 'flow-preview/my-app-development:1'")
+    expect(calls.some((call) => call.includes("node:22-alpine"))).toBe(false)
+  })
+
+  it("removes the images that no preview uses any more when it builds a preview", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const { runner, calls } = stubbedDocker({
+      "docker images": {
+        ok: true,
+        exitCode: 0,
+        output: "flow-preview/old-app-production:2\n",
+        timedOut: false,
+      },
+    })
+
+    await startADevelopmentPreview({ stateDir, runner, port: server.port })
+
+    expect(calls).toContain("docker image rm 'flow-preview/old-app-production:2'")
+  })
+
+  it("keeps the image of the previous preview when the build of the new one fails", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const { runner, calls } = stubbedDocker({
+      "docker build": { ok: false, exitCode: 1, output: "the build failed", timedOut: false },
+    })
+
+    await startADevelopmentPreview({ stateDir, runner, port: server.port })
+
+    // Nothing was built, so nothing was removed.
+    expect(calls.some((call) => call.startsWith("docker image rm"))).toBe(false)
   })
 })
 
