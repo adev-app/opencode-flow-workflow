@@ -130,6 +130,55 @@ describe("the file of the GitHub CLI", () => {
     expect(text).not.toContain("ghp_old")
   })
 
+  it("keeps the other hosts of the file as they are", () => {
+    const before = [
+      "git.example.com:",
+      "    users:",
+      "        someone:",
+      "            oauth_token: other",
+      "github.com:",
+      "    users:",
+      "        my-user:",
+      "            oauth_token: ghp_secret",
+      "",
+    ].join("\n")
+    const text = setGithubEntry(before, { section: "organizations", name: "my-org", token: "gho_secret" })
+    expect(text).toContain("git.example.com:")
+    expect(text).toContain("oauth_token: other")
+    expect(text).toContain("oauth_token: gho_secret")
+    expect(parseGithubEntries(text)).toEqual([
+      { section: "users", name: "my-user", token: "ghp_secret" },
+      { section: "organizations", name: "my-org", token: "gho_secret" },
+    ])
+  })
+
+  it("reads a token that is quoted", () => {
+    const text = [
+      "# the file of the GitHub CLI",
+      "github.com:",
+      "    users:",
+      "        my-user:",
+      '            oauth_token: "ghp_secret"',
+      "",
+    ].join("\n")
+    expect(parseGithubEntries(text)).toEqual([
+      { section: "users", name: "my-user", token: "ghp_secret" },
+    ])
+  })
+
+  it("adds the token to an account that has none", () => {
+    const before = [
+      "github.com:",
+      "    users:",
+      "        my-user:",
+      "            git_protocol: https",
+      "",
+    ].join("\n")
+    const text = setGithubEntry(before, { section: "users", name: "my-user", token: "ghp_secret" })
+    expect(text).toContain("git_protocol: https")
+    expect(text).toContain("oauth_token: ghp_secret")
+  })
+
   it("reads the accounts of the file back", () => {
     const text = [
       "github.com:",

@@ -592,6 +592,8 @@ github.com:
 
 - The token belongs to the organization when the wizard asks for one, and to
   the account of the person otherwise. The organization is optional.
+- Without an account and without an organization in the settings of the
+  machine, the plugin takes the first entry of the file.
 - The file is `~/.config/gh/hosts.yml`. It keeps the mode 0600 and its
   folder keeps the mode 0700.
 - The entries of other accounts stay untouched. The plugin parses the file
@@ -652,6 +654,8 @@ other machines is local.
 - A working tree with changes is left alone, and the reason is reported.
 - The sync runs once per session, never in a worktree of a task, and it
   never touches the branch of a running task.
+- The sync stays away while a task runs in the project: the task holds the
+  checkout. A task that starts begins on the branch that the remote has.
 - The sync and the push report what they did in words: which commits came
   in, which branch was pushed, and why nothing happened.
 

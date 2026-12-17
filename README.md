@@ -150,7 +150,8 @@ other machines is local.
 The update is a fast-forward and nothing else: no merge, no rebase, no
 rewritten history. A working tree with changes is left alone, and the reason
 is reported. The sync runs once per session, never in a worktree of a task,
-and it never touches the branch of a running task.
+and it never touches the branch of a running task. It stays away while a
+task runs in the project: the task holds the checkout.
 
 ## The previews
 
