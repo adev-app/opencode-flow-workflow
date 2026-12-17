@@ -1,0 +1,265 @@
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from "node:http"
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, describe, expect, it } from "vitest"
+import { startProxy, type ProxyHandle } from "../proxy.ts"
+import { saveRoutes } from "../routes.ts"
+
+const DOMAIN = "local.test"
+const DEV_DOMAIN = "dev.local.test"
+
+type Upstream = { server: Server; port: number }
+
+const cleanups: (() => Promise<void> | void)[] = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+/** A preview server that answers with what it received. */
+async function startUpstream(name: string): Promise<Upstream> {
+  const sockets: { destroy: () => void }[] = []
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = []
+    request.on("data", (chunk: Buffer) => chunks.push(chunk))
+    request.on("end", () => {
+      response.writeHead(200, { "Content-Type": "application/json" })
+      response.end(
+        JSON.stringify({
+          name,
+          method: request.method,
+          url: request.url,
+          headers: request.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }),
+      )
+    })
+  })
+  server.on("upgrade", (_request, socket) => {
+    sockets.push(socket)
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    socket.write("hello from the upgrade")
+  })
+  await new Promise<void>((resolve) => server.listen(0, resolve))
+  const address = server.address()
+  const port = typeof address === "object" && address ? address.port : 0
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        for (const socket of sockets) socket.destroy()
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  )
+  return { server, port }
+}
+
+type Answer = { status: number; body: string; headers: IncomingHttpHeaders }
+
+function ask(
+  port: number,
+  host: string,
+  options: { path?: string; method?: string; body?: string; password?: string } = {},
+): Promise<Answer> {
+  const headers: Record<string, string> = { host }
+  if (options.password !== undefined) {
+    headers.authorization = `Basic ${Buffer.from(`flow:${options.password}`).toString("base64")}`
+  }
+  if (options.body !== undefined) headers["content-length"] = String(Buffer.byteLength(options.body))
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: options.path ?? "/",
+        method: options.method ?? "GET",
+        headers,
+      },
+      (response) => {
+        const chunks: Buffer[] = []
+        response.on("data", (chunk: Buffer) => chunks.push(chunk))
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+            headers: response.headers,
+          }),
+        )
+      },
+    )
+    request.on("error", reject)
+    if (options.body !== undefined) request.write(options.body)
+    request.end()
+  })
+}
+
+/** The proxy, with a registry that holds the two previews of a project. */
+async function startProxyFor(routes: { project: string; kind: "production" | "development"; port: number }[], options: { password?: string; caCertificate?: string } = {}): Promise<{ handle: ProxyHandle; port: number; directory: string }> {
+  const directory = mkdtempSync(join(tmpdir(), "flow-proxy-"))
+  const routesFile = join(directory, "routes.json")
+  saveRoutes(routesFile, { routes: routes.map((route) => ({ ...route, updatedAt: 0 })) })
+  const caPath = join(directory, "ca.crt")
+  writeFileSync(caPath, options.caCertificate ?? "-----BEGIN CERTIFICATE-----\nlocal\n-----END CERTIFICATE-----\n")
+  const handle = await startProxy({
+    domain: DOMAIN,
+    devDomain: DEV_DOMAIN,
+    httpPort: 0,
+    httpsPort: 0,
+    fallbackHttpPort: 0,
+    fallbackHttpsPort: 0,
+    ...(options.password !== undefined ? { password: options.password } : {}),
+    routesPath: routesFile,
+    caCertPath: caPath,
+    leafCertPath: join(directory, "leaf.crt"),
+    leafKeyPath: join(directory, "leaf.key"),
+  })
+  cleanups.push(() => handle.close())
+  return { handle, port: handle.status.httpPort ?? 0, directory }
+}
+
+describe("the proxy of the previews", () => {
+  it("sends the production host to the production preview", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: production.port },
+    ])
+
+    const answer = await ask(port, `my-app.${DOMAIN}`, { path: "/page?a=1" })
+    expect(answer.status).toBe(200)
+    const body = JSON.parse(answer.body) as { name: string; url: string; headers: Record<string, string> }
+    expect(body.name).toBe("production")
+    expect(body.url).toBe("/page?a=1")
+    expect(body.headers["x-forwarded-proto"]).toBe("http")
+    expect(body.headers["x-forwarded-host"]).toBe(`my-app.${DOMAIN}`)
+    expect(body.headers["x-forwarded-for"]).toBeTruthy()
+  })
+
+  it("sends the development host to the development preview", async () => {
+    const production = await startUpstream("production")
+    const development = await startUpstream("development")
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: production.port },
+      { project: "my-app", kind: "development", port: development.port },
+    ])
+
+    const answer = await ask(port, `my-app.${DEV_DOMAIN}`)
+    expect(answer.status).toBe(200)
+    expect((JSON.parse(answer.body) as { name: string }).name).toBe("development")
+  })
+
+  it("passes the method, the body and the query through", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: production.port },
+    ])
+
+    const answer = await ask(port, `my-app.${DOMAIN}`, {
+      method: "POST",
+      path: "/save?x=1",
+      body: "hello",
+    })
+    const body = JSON.parse(answer.body) as { method: string; url: string; body: string }
+    expect(body.method).toBe("POST")
+    expect(body.url).toBe("/save?x=1")
+    expect(body.body).toBe("hello")
+  })
+
+  it("answers an unknown host with a page that names the known routes", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: production.port },
+    ])
+
+    const answer = await ask(port, `other.${DOMAIN}`)
+    expect(answer.status).toBe(404)
+    expect(answer.body).toContain("not known")
+    expect(answer.body).toContain(`my-app.${DOMAIN}`)
+  })
+
+  it("answers a preview that does not run with a clear page", async () => {
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: 1 },
+    ])
+
+    const answer = await ask(port, `my-app.${DOMAIN}`)
+    expect(answer.status).toBe(502)
+    expect(answer.body).toContain("does not answer")
+  })
+
+  it("asks for the password when one is configured", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor(
+      [{ project: "my-app", kind: "production", port: production.port }],
+      { password: "secret-password" },
+    )
+
+    const withoutPassword = await ask(port, `my-app.${DOMAIN}`)
+    expect(withoutPassword.status).toBe(401)
+    expect(withoutPassword.headers["www-authenticate"]).toContain("Basic")
+
+    const withPassword = await ask(port, `my-app.${DOMAIN}`, { password: "secret-password" })
+    expect(withPassword.status).toBe(200)
+
+    const withWrongPassword = await ask(port, `my-app.${DOMAIN}`, { password: "another-password" })
+    expect(withWrongPassword.status).toBe(401)
+  })
+
+  it("serves the certificate of the machine", async () => {
+    const { port } = await startProxyFor([], { caCertificate: "-----BEGIN CERTIFICATE-----\nthe ca\n" })
+    const answer = await ask(port, `ca.${DOMAIN}`)
+    expect(answer.status).toBe(200)
+    expect(answer.body).toContain("BEGIN CERTIFICATE")
+    expect(answer.headers["content-type"]).toContain("x-x509-ca-cert")
+  })
+
+  it("passes a WebSocket upgrade through", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: production.port },
+    ])
+
+    const message = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const request = httpRequest({
+        host: "127.0.0.1",
+        port,
+        path: "/socket",
+        headers: {
+          host: `my-app.${DOMAIN}`,
+          connection: "Upgrade",
+          upgrade: "websocket",
+          "sec-websocket-version": "13",
+          "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        },
+      })
+      request.on("upgrade", (response, socket, head) => {
+        // The bytes that came with the answer of the server belong to the
+        // stream of the socket, not to the head of the answer.
+        if (head && head.length > 0) socket.unshift(head)
+        let text = ""
+        socket.on("data", (chunk: Buffer) => {
+          text += chunk.toString("utf8")
+          if (text.includes("hello from the upgrade")) {
+            socket.destroy()
+            resolve({ status: response.statusCode ?? 0, text })
+          }
+        })
+        socket.on("error", reject)
+      })
+      request.on("error", reject)
+      request.end()
+    })
+
+    expect(message.status).toBe(101)
+    expect(message.text).toContain("hello from the upgrade")
+  })
+
+  it("says that the HTTPS port could not be bound when there is no certificate", async () => {
+    const { handle } = await startProxyFor([])
+    expect(handle.status.errors.length).toBeGreaterThan(0)
+    expect(handle.status.errors[0]).toContain("HTTPS")
+  })
+})
