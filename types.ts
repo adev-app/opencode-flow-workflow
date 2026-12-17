@@ -36,6 +36,7 @@ export type FlowConfig = {
     deleteBranch: boolean
   }
   models: { implementer?: string; reviewer?: string }
+  sessions: { archiveOnFinish: boolean }
   progressUpdates: "milestones" | "off"
 }
 

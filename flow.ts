@@ -221,6 +221,33 @@ async function removeWorktree(ctx: Ctx, flow: FlowRecord): Promise<void> {
   } catch {}
 }
 
+/**
+ * Close the worker sessions of a finished flow.
+ *
+ * A worker that still runs is interrupted, so that nothing keeps working in
+ * the background. Then both sessions are archived: they leave the list of the
+ * sessions, but their content stays readable for anyone who looks for it.
+ */
+async function closeWorkerSessions(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<void> {
+  for (const sessionID of [flow.implementerSessionID, flow.reviewerSessionID]) {
+    if (!sessionID) continue
+    try {
+      const info = await ctx.session.get({ sessionID })
+      const busy = info?.time?.busy ?? 0
+      const idle = info?.time?.idle ?? 0
+      if (busy > idle) {
+        await ctx.session.interrupt({ sessionID })
+        await sleep(500)
+      }
+    } catch {}
+    if (config.sessions.archiveOnFinish) {
+      try {
+        await ctx.session.update({ sessionID, archived: true })
+      } catch {}
+    }
+  }
+}
+
 async function runChecks(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<CheckOutcome[]> {  const outcomes: CheckOutcome[] = []
   for (const check of config.checks) {
     if (!check.command) continue
@@ -528,6 +555,10 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       flow.worktreeDir ? `\nThe worktree ${flow.worktreeDir} still holds the work.` : "",
     ].join("\n")
     await sendUpdate(ctx, flow, config, message)
+  } finally {
+    // The workers of the flow are closed in every case: interrupted when they
+    // still run, archived when they are done.
+    await closeWorkerSessions(ctx, flow, config)
   }
 }
 

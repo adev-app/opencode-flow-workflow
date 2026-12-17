@@ -231,6 +231,9 @@ export default {
             try {
               await ctx.session.interrupt({ sessionID })
             } catch {}
+            try {
+              await ctx.session.update({ sessionID, archived: true })
+            } catch {}
           }
           await ctx.storage.set(`flow/${flow.id}`, flow as any)
           return { content: `The flow ${flow.id} is cancelled.` }

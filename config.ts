@@ -13,6 +13,7 @@ export function defaultConfig(): FlowConfig {
     worktree: { branchPrefix: "flow/", directory: undefined },
     merge: { enabled: true, target: "current", cleanupWorktree: true, deleteBranch: true },
     models: {},
+    sessions: { archiveOnFinish: true },
     progressUpdates: "milestones",
   }
 }
@@ -39,6 +40,7 @@ export function mergeConfig(base: FlowConfig, override: any): FlowConfig {
     worktree: { ...base.worktree, ...(override.worktree ?? {}) },
     merge: { ...base.merge, ...(override.merge ?? {}) },
     models: { ...base.models, ...(override.models ?? {}) },
+    sessions: { ...base.sessions, ...(override.sessions ?? {}) },
     progressUpdates: override.progressUpdates ?? base.progressUpdates,
   }
   return out

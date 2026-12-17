@@ -11,6 +11,9 @@
   "worktree": {
     "branchPrefix": "flow/"
   },
+  "sessions": {
+    "archiveOnFinish": true
+  },
   "merge": {
     "enabled": true,
     "target": "current",

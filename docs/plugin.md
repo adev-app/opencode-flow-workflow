@@ -81,6 +81,7 @@ Without the marker the turn is repeated once, then the flow escalates.
   "worktree": { "branchPrefix": "flow/", "directory": null },
   "merge": { "enabled": true, "target": "current", "cleanupWorktree": true, "deleteBranch": true },
   "models": { "implementer": null, "reviewer": null },
+  "sessions": { "archiveOnFinish": true },
   "progressUpdates": "milestones"
 }
 ```
@@ -93,6 +94,9 @@ Without the marker the turn is repeated once, then the flow escalates.
 - `models.implementer` and `models.reviewer` take a `provider/model#variant`.
   Without them the worker sessions inherit the model of the orchestrator
   session.
+- `sessions.archiveOnFinish` archives the worker sessions when the flow ends.
+  A worker that still runs is interrupted first. The content of an archived
+  session stays readable; it only leaves the list of the sessions.
 - The checks run with `FLOW_BASE_SHA` and `FLOW_WORKTREE` in the environment,
   so a check can look at the diff of the task.
 - A check whose command does not exist in the project fails the flow with a

@@ -211,6 +211,7 @@ export function scaffoldProject(dir: string, options: { force?: boolean } = {}):
           checks: info.checks,
           limits: { maxFixRounds: 3, maxReviewRounds: 2, stepTimeoutMs: 1800000 },
           worktree: { branchPrefix: "flow/" },
+          sessions: { archiveOnFinish: true },
           merge: { enabled: true, target: "current", cleanupWorktree: true, deleteBranch: true },
           progressUpdates: "milestones",
         },
