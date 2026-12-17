@@ -93,6 +93,12 @@ describe("the scaffolding of a project", () => {
       "utf8",
     )
     expect(conventions).toContain("categories")
+    // The conventions name the categories, the preview and the variables of
+    // the tests, in the words of the agents.
+    expect(conventions).toContain("`unit` — `npm run test:unit`")
+    expect(conventions).toContain("`e2e` — `npm run test:e2e`")
+    expect(conventions).toContain("FLOW_DEV_URL")
+    expect(conventions).toContain("A test that starts a server of its own does not test the preview")
 
     const agents = readFileSync(join(directory, "AGENTS.md"), "utf8")
     expect(agents).toContain("npm run test:unit")
