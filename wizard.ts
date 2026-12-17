@@ -381,6 +381,13 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
 
     const account = organization ? undefined : check?.login ?? setup.githubAccount
 
+    // The account and the organization of GitHub belong to the settings of
+    // the machine. The token itself never comes into the configuration. The
+    // answers go into the answers of the setup before the keys that changed
+    // are computed, so that a new account really replaces the old one.
+    if (organization) answers.githubOrganization = organization
+    if (account) answers.githubAccount = account
+
     output.write("\nThese are the settings of the machine:\n")
     output.write(`  domain:        ${answers.domain ?? setup.domain ?? "(unchanged)"}\n`)
     output.write(`  dns server:    ${answers.dnsIp ?? setup.dnsIp ?? "(not set)"}\n`)
@@ -437,11 +444,6 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
         return answer
       },
     }
-
-    // The account and the organization of GitHub belong to the settings of
-    // the machine. The token itself never comes into the configuration.
-    if (organization) answers.githubOrganization = organization
-    if (account) answers.githubAccount = account
 
     const report = await runMachineSetup(answers, setupOptions)
 

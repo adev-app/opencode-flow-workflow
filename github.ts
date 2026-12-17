@@ -47,8 +47,8 @@ export function askpassHelperPath(stateDir: string): string {
 }
 
 /** The file with the token in the format of netrc, for curl. */
-export function githubNetrcPath(stateDir: string): string {
-  return join(githubSecretDir(stateDir), "netrc")
+export function githubNetrcPath(stateDir: string, name = "netrc"): string {
+  return join(githubSecretDir(stateDir), name)
 }
 
 // ------------------------------------------------------------ the hosts file
@@ -416,6 +416,25 @@ export function prepareGithubAuth(stateDir: string, token: string): Record<strin
   return { GIT_ASKPASS: helper, GIT_TERMINAL_PROMPT: "0" }
 }
 
+/**
+ * The environment of git for the machine.
+ *
+ * Git never asks the terminal for a secret: it either gets the token
+ * through the helper of the machine, or it fails without asking. The secret
+ * of the machine is used when the caller has no token of its own.
+ */
+export function gitAuthEnv(
+  stateDir: string | undefined,
+  token: string | undefined,
+): Record<string, string> {
+  if (!stateDir) return { GIT_TERMINAL_PROMPT: "0" }
+  if (token) return prepareGithubAuth(stateDir, token)
+  if (readGithubSecret(stateDir)) {
+    return { GIT_ASKPASS: writeAskpassHelper(stateDir), GIT_TERMINAL_PROMPT: "0" }
+  }
+  return { GIT_TERMINAL_PROMPT: "0" }
+}
+
 // ------------------------------------------------------------------ the API
 
 /** The answer of the API of GitHub. */
@@ -450,23 +469,26 @@ export function parseCurlAnswer(output: string): GithubApiAnswer {
 }
 
 /** The file of netrc for the API of GitHub. Only the machine can read it. */
-export function writeGithubNetrc(stateDir: string, token: string): string {
+export function writeGithubNetrc(stateDir: string, token: string, name = "netrc"): string {
   const folder = githubSecretDir(stateDir)
   mkdirSync(folder, { recursive: true, mode: 0o700 })
-  const path = githubNetrcPath(stateDir)
+  const path = githubNetrcPath(stateDir, name)
   writeFileSync(path, `machine ${GITHUB_API_HOST} login x-access-token password ${token}\n`, { mode: 0o600 })
   chmodSync(path, 0o600)
   return path
 }
 
 /** The file of netrc goes away as soon as the call is done. */
-export function removeGithubNetrc(stateDir: string): void {
+export function removeGithubNetrc(stateDir: string, name = "netrc"): void {
   try {
-    rmSync(githubNetrcPath(stateDir), { force: true })
+    rmSync(githubNetrcPath(stateDir, name), { force: true })
   } catch {
     // The file is gone or was never there.
   }
 }
+
+/** The number of the calls of the API. Every call gets its own file. */
+let netrcCalls = 0
 
 /**
  * A call to the API of GitHub.
@@ -485,7 +507,11 @@ export async function githubApi(options: {
   runner?: CommandRunner
 }): Promise<GithubApiAnswer> {
   const runner = options.runner ?? runShell
-  const netrc = writeGithubNetrc(options.stateDir, options.token)
+  // Every call gets its own file of netrc: two calls that run at the same
+  // time never fight over the same file.
+  netrcCalls += 1
+  const name = `netrc-${process.pid}-${netrcCalls}`
+  const netrc = writeGithubNetrc(options.stateDir, options.token, name)
   try {
     const args = [
       "curl",
@@ -514,7 +540,7 @@ export async function githubApi(options: {
     }
     return parseCurlAnswer(result.output)
   } finally {
-    removeGithubNetrc(options.stateDir)
+    removeGithubNetrc(options.stateDir, name)
   }
 }
 
@@ -853,7 +879,7 @@ export async function syncProject(options: {
       detail: "The project has uncommitted changes, so the remote was left alone.",
     }
   }
-  const env = options.token && options.stateDir ? prepareGithubAuth(options.stateDir, options.token) : undefined
+  const env = gitAuthEnv(options.stateDir, options.token)
   const fetch = await gitRun({ dir: options.dir, args: ["fetch", "origin"], runner, env })
   if (!fetch.ok) {
     return {
@@ -990,7 +1016,7 @@ export async function pushBranch(options: {
       detail: `"${branch}" is not the name of a branch, so nothing was pushed.`,
     }
   }
-  const env = options.stateDir ? prepareGithubAuth(options.stateDir, options.token) : undefined
+  const env = gitAuthEnv(options.stateDir, options.token)
   const upstream = await gitUpstream({ dir: options.dir, branch, runner })
   // The commits that the remote does not have yet. A branch without an
   // upstream has all of its commits.
@@ -1089,7 +1115,7 @@ export async function cloneRepository(options: {
   }
   const runner = options.runner ?? runShell
   const url = repositoryUrl(repository.owner, repository.name)
-  const env = options.token && options.stateDir ? prepareGithubAuth(options.stateDir, options.token) : undefined
+  const env = gitAuthEnv(options.stateDir, options.token)
   mkdirSync(dirname(options.target), { recursive: true })
   const clone = await gitRun({
     dir: dirname(options.target),
@@ -1290,6 +1316,8 @@ export async function githubStatus(options: {
   dir: string
   /** The state directory of the machine. */
   stateDir: string
+  /** The file of the GitHub CLI. The tests give them one of their own. */
+  hostsPath?: string
   /** The account of the plugin, when the machine knows it. */
   account?: string
   /** The organization of the plugin, when the machine knows it. */
@@ -1298,12 +1326,16 @@ export async function githubStatus(options: {
 }): Promise<GithubStatus> {
   const runner = options.runner ?? runShell
   const token = readGithubToken({
-    hostsPath: ghHostsPath(),
+    hostsPath: options.hostsPath ?? ghHostsPath(),
     stateDir: options.stateDir,
     ...(options.account ? { account: options.account } : {}),
     ...(options.organization ? { organization: options.organization } : {}),
   })
   const lines: string[] = []
+  // The account of the person and the organization are two different things:
+  // the report names the one that the token belongs to.
+  const account = token?.section === "users" ? token.name : undefined
+  const organization = token?.section === "organizations" ? token.name : options.organization
   if (token) {
     const owner = token.name || options.organization || options.account
     lines.push(
@@ -1333,8 +1365,8 @@ export async function githubStatus(options: {
   )
   return {
     hasToken: Boolean(token),
-    ...(token && token.name ? { account: token.name } : {}),
-    ...(options.organization ? { organization: options.organization } : {}),
+    ...(account ? { account } : {}),
+    ...(organization ? { organization } : {}),
     ...(remote ? { remote } : {}),
     ...(branch ? { branch } : {}),
     behind,

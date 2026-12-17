@@ -14,6 +14,7 @@ import {
   pushBranch,
   readGithubToken,
   syncProject,
+  type SyncReport,
 } from "./github.ts"
 import { closeMachineProxy, ensureMachineProxy, machineProxyStatus, type MachineProxy } from "./proxy.ts"
 import { findRoute, hostForRoute, loadRoutes, removeRoute, routesPath, saveRoutes, upsertRoute } from "./routes.ts"
@@ -244,19 +245,26 @@ function flowRunsIn(directory: string): boolean {
  * The sync runs once per session, never in a worktree of a task, and it never
  * touches the branch of a running task. A session that fails to sync is not
  * blocked by it.
+ *
+ * The report comes back to the caller. The hook of the session tells the
+ * human about it; the tool of the flow puts it in its own answer.
  */
-async function syncSession(ctx: Ctx, sessionID: string): Promise<void> {
-  if (!sessionID || syncedSessions.has(sessionID)) return
+async function syncSession(
+  ctx: Ctx,
+  sessionID: string,
+  options: { announce?: boolean } = {},
+): Promise<SyncReport | undefined> {
+  if (!sessionID || syncedSessions.has(sessionID)) return undefined
   syncedSessions.add(sessionID)
   try {
     const session = await ctx.session.get({ sessionID })
     const dir = session?.location?.directory ?? ctx.location?.directory
-    if (!dir) return
+    if (!dir) return undefined
     // The sync never runs in a worktree of a task: the worktree holds the
     // work of the task, and its branch belongs to the task.
-    if (await isLinkedWorktree({ dir })) return
+    if (await isLinkedWorktree({ dir })) return undefined
     // The sync stays away while a task runs in the project.
-    if (flowRunsIn(dir)) return
+    if (flowRunsIn(dir)) return undefined
     const setup = loadMachineConfig().setup
     const token = readGithubToken({
       hostsPath: ghHostsPath(),
@@ -270,10 +278,13 @@ async function syncSession(ctx: Ctx, sessionID: string): Promise<void> {
       ...(token ? { token: token.token } : {}),
       busyBranches: busyBranches(),
     })
-    if (!report.notice) return
-    await ctx.session.synthetic({ sessionID, text: `[flow] ${report.detail}` })
+    if (report.notice && options.announce) {
+      await ctx.session.synthetic({ sessionID, text: `[flow] ${report.detail}` })
+    }
+    return report
   } catch {
     // A sync that fails never blocks the session of the human.
+    return undefined
   }
 }
 
@@ -374,8 +385,10 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         }
 
         // The commits of the remote come in at the start of the session, so
-        // that the work of the human and of the other machines is local.
-        void syncSession(ctx, context.sessionID)
+        // that the work of the human and of the other machines is local. The
+        // sync is done before the flow starts: the task then begins on the
+        // branch that the remote has.
+        const synced = await syncSession(ctx, context.sessionID)
 
         const gate = setupGateMessage()
         if (gate) return { content: gate }
@@ -443,6 +456,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
             scaffolded
               ? `The project had no flow configuration, so it was set up on the fly: ${scaffolded.created.join(", ")}.`
               : "",
+            synced ? `The remote of the project: ${synced.detail}` : "",
             `The pipeline now works on it: worktree, implementer, tests, checks, reviewer, merge.`,
             `You get a message when it reaches a milestone, when it needs a decision, and when it is done.`,
           ]
@@ -743,6 +757,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
           const status = await githubStatus({
             dir: projectDir,
             stateDir,
+            hostsPath: ghHostsPath(),
             ...(setup.githubAccount ? { account: setup.githubAccount } : {}),
             ...(setup.githubOrganization ? { organization: setup.githubOrganization } : {}),
           })
@@ -751,6 +766,11 @@ export function addTools(ctx: Ctx): (editor: any) => void {
 
         if (action === "sync") {
           if (!projectDir) return { content: "The project of this session is unknown." }
+          // The sync stays away while a task runs in the project: the task
+          // holds the checkout.
+          if (flowRunsIn(projectDir)) {
+            return { content: "A task runs in this project, so the remote was left alone." }
+          }
           const report = await syncProject({
             dir: projectDir,
             stateDir,
@@ -876,13 +896,17 @@ export default {
     // of the project, so that the work of the human and of the other
     // machines is local. A runtime that does not know the hook runs the sync
     // with the tools of the plugin.
+    let disposeHook: (() => Promise<void>) | undefined
     const hook = (ctx.session as { hook?: unknown } | undefined)?.hook
     if (typeof hook === "function") {
       try {
-        await ctx.session.hook("context", async (event: { sessionID?: string }) => {
+        const registration = await ctx.session.hook("context", async (event: { sessionID?: string }) => {
           if (!event?.sessionID) return
-          await syncSession(ctx, event.sessionID)
+          await syncSession(ctx, event.sessionID, { announce: true })
         })
+        if (registration && typeof registration.dispose === "function") {
+          disposeHook = () => registration.dispose()
+        }
       } catch {
         // The runtime of the server does not know this hook.
       }
@@ -904,8 +928,16 @@ export default {
     }
 
     // The API of OpenCode calls the cleanup when the plugin is unloaded. It
-    // closes the proxy, so that a reload never leaves a second proxy behind.
+    // closes the proxy, so that a reload never leaves a second proxy behind,
+    // and it gives the hook of the session back.
     return async () => {
+      if (disposeHook) {
+        try {
+          await disposeHook()
+        } catch {
+          // The hook is already gone.
+        }
+      }
       await closeMachineProxy(proxy)
     }
   },

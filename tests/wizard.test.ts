@@ -487,6 +487,61 @@ describe("the token of GitHub", () => {
     expect(config.setup.githubAccount).toBe("my-user")
   })
 
+  it("replaces the account that is there when the token belongs to another one", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const hostsPath = join(directory, "gh", "hosts.yml")
+    mkdirSync(join(directory, "gh"), { recursive: true })
+    writeFileSync(
+      hostsPath,
+      "github.com:\n    users:\n        old-user:\n            oauth_token: ghp_old\n",
+    )
+    writeFileSync(
+      configPath,
+      JSON.stringify({ setup: { githubAccount: "old-user", projectsRoot: join(directory, "projects") } }),
+    )
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "ghp_secret",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath,
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    // The account of the machine is the one of the new token.
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { githubAccount?: string }
+    }
+    expect(config.setup.githubAccount).toBe("my-user")
+
+    // The entry of the old account stays in the file of the GitHub CLI.
+    const hosts = readFileSync(hostsPath, "utf8")
+    expect(hosts).toContain("old-user:")
+    expect(hosts).toContain("ghp_old")
+    expect(hosts).toContain("my-user:")
+  })
+
   it("writes the token of an organization under the organizations", async () => {
     const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
     const configPath = join(directory, "flow.json")

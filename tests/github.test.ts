@@ -7,6 +7,9 @@ import {
   cloneRepository,
   createProject,
   createRepository,
+  gitAuthEnv,
+  githubApi,
+  githubStatus,
   isBranchName,
   isLinkedWorktree,
   parseCurlAnswer,
@@ -44,10 +47,13 @@ function apiAnswer(body: string, status = 200, headers: Record<string, string> =
 function stubbed(answers: { needle: string; output: string; ok?: boolean }[]): {
   runner: CommandRunner
   calls: string[]
+  envs: (Record<string, string> | undefined)[]
 } {
   const calls: string[] = []
-  const runner: CommandRunner = async (command): Promise<CommandResult> => {
+  const envs: (Record<string, string> | undefined)[] = []
+  const runner: CommandRunner = async (command, options): Promise<CommandResult> => {
     calls.push(command)
+    envs.push(options?.env)
     for (const answer of answers) {
       if (!command.includes(answer.needle)) continue
       return {
@@ -59,7 +65,7 @@ function stubbed(answers: { needle: string; output: string; ok?: boolean }[]): {
     }
     return { ok: true, exitCode: 0, output: "", timedOut: false }
   }
-  return { runner, calls }
+  return { runner, calls, envs }
 }
 
 /** The answers of git for a project that is behind its remote. */
@@ -191,6 +197,24 @@ describe("the helper that gives the token to git", () => {
     expect(script).not.toContain("ghp_secret")
     expect(statSync(helper).mode & 0o777).toBe(0o700)
   })
+
+  it("never lets git ask the terminal for a secret", () => {
+    const directory = temporaryDirectory()
+    const withToken = gitAuthEnv(directory, "ghp_secret")
+    expect(withToken.GIT_TERMINAL_PROMPT).toBe("0")
+    expect(withToken.GIT_ASKPASS).toBeTruthy()
+    // The token is not in the environment of git.
+    expect(JSON.stringify(withToken)).not.toContain("ghp_secret")
+
+    writeGithubSecret(directory, "ghp_secret")
+    const withSecret = gitAuthEnv(directory, undefined)
+    expect(withSecret.GIT_ASKPASS).toBeTruthy()
+    expect(withSecret.GIT_TERMINAL_PROMPT).toBe("0")
+
+    const without = gitAuthEnv(temporaryDirectory(), undefined)
+    expect(without.GIT_ASKPASS).toBeUndefined()
+    expect(without.GIT_TERMINAL_PROMPT).toBe("0")
+  })
 })
 
 describe("the check of a token", () => {
@@ -251,6 +275,47 @@ describe("the check of a token", () => {
     const answer = parseCurlAnswer(apiAnswer(JSON.stringify({ login: "my-user" }), 200))
     expect(answer.status).toBe(200)
     expect(answer.body).toContain("my-user")
+  })
+
+  it("gives every call its own file of netrc", async () => {
+    const directory = temporaryDirectory()
+    const { runner, calls } = stubbed([
+      { needle: "curl", output: apiAnswer(JSON.stringify({ login: "my-user" }), 200) },
+    ])
+    await githubApi({ path: "/user", token: "ghp_secret", stateDir: directory, runner })
+    await githubApi({ path: "/user", token: "ghp_secret", stateDir: directory, runner })
+    const files = calls
+      .map((call) => call.match(/--netrc-file '([^']+)'/)?.[1])
+      .filter((file): file is string => Boolean(file))
+    expect(files).toHaveLength(2)
+    expect(files[0]).not.toBe(files[1])
+    // The file of netrc is gone when the call is done.
+    for (const file of files) expect(existsSync(file)).toBe(false)
+  })
+})
+
+describe("the state of GitHub", () => {
+  it("tells the account of the person and the organization apart", async () => {
+    const directory = temporaryDirectory()
+    const hostsPath = join(directory, "hosts.yml")
+    writeFileSync(
+      hostsPath,
+      "github.com:\n    organizations:\n        my-org:\n            oauth_token: gho_secret\n",
+    )
+    const { runner } = stubbed([{ needle: "'remote'", output: "", ok: false }])
+    const status = await githubStatus({
+      dir: directory,
+      stateDir: directory,
+      hostsPath,
+      organization: "my-org",
+      runner,
+    })
+    expect(status.hasToken).toBe(true)
+    expect(status.organization).toBe("my-org")
+    expect(status.account).toBeUndefined()
+    expect(status.lines.join("\n")).toContain("the organization my-org")
+    // The token never appears in the report.
+    expect(status.lines.join("\n")).not.toContain("gho_secret")
   })
 })
 
@@ -408,8 +473,8 @@ describe("the worktree of a task", () => {
 describe("the sync of a project", () => {
   it("brings the commits of the remote in and names them", async () => {
     const directory = temporaryDirectory()
-    const { runner, calls } = stubbed(behindRemote())
-    const report = await syncProject({ dir: directory, stateDir: directory, runner })
+    const { runner, calls, envs } = stubbed(behindRemote())
+    const report = await syncProject({ dir: directory, stateDir: directory, token: "ghp_secret", runner })
     expect(report.action).toBe("synced")
     expect(report.commits).toHaveLength(2)
     expect(report.detail).toContain("abc1234")
@@ -419,6 +484,12 @@ describe("the sync of a project", () => {
     expect(merge).toContain("'--ff-only'")
     expect(merge).not.toContain("--rebase")
     expect(calls.filter((call) => call.includes("'merge'"))).toHaveLength(1)
+    // The token never appears in a command of git: git gets it through the
+    // helper of the machine.
+    for (const call of calls) expect(call).not.toContain("ghp_secret")
+    const fetch = envs[calls.findIndex((call) => call.includes("'fetch'"))]
+    expect(fetch?.GIT_ASKPASS).toBeTruthy()
+    expect(fetch?.GIT_TERMINAL_PROMPT).toBe("0")
   })
 
   it("leaves a working tree with changes alone and says why", async () => {
