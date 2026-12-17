@@ -1,0 +1,27 @@
+{
+  "test": {
+    "command": "npm test",
+    "timeoutMs": 900000
+  },
+  "checks": [
+    { "name": "typecheck", "command": "npm run typecheck" }
+  ],
+  "limits": {
+    "maxFixRounds": 8,
+    "maxReviewRounds": 4,
+    "stepTimeoutMs": 3600000
+  },
+  "worktree": {
+    "branchPrefix": "flow/"
+  },
+  "sessions": {
+    "archiveOnFinish": true
+  },
+  "merge": {
+    "enabled": true,
+    "target": "current",
+    "cleanupWorktree": true,
+    "deleteBranch": true
+  },
+  "progressUpdates": "milestones"
+}
