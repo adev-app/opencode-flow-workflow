@@ -79,6 +79,26 @@ describe("the scaffolding of a project", () => {
     expect(config.test.categories).toEqual([{ name: "unit", command: "npm test" }])
   })
 
+  it("names the categories of the tests in the conventions of the project", () => {
+    const directory = project({
+      build: "next build",
+      test: "vitest run",
+      "test:unit": "vitest run unit",
+      "test:e2e": "vitest run e2e",
+    })
+    scaffoldProject(directory)
+
+    const conventions = readFileSync(
+      join(directory, ".opencode", "skills", "project-conventions", "SKILL.md"),
+      "utf8",
+    )
+    expect(conventions).toContain("categories")
+
+    const agents = readFileSync(join(directory, "AGENTS.md"), "utf8")
+    expect(agents).toContain("npm run test:unit")
+    expect(agents).toContain("npm run test:e2e")
+  })
+
   it("does not write a stack that the project only guesses", () => {
     const directory = mkdtempSync(join(tmpdir(), "flow-scaffold-"))
     const projectDir = join(directory, "my-app")

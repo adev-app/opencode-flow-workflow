@@ -109,7 +109,10 @@ function commandsBlock(info: ProjectInfo): string {
   if (info.scripts.typecheck) lines.push(`${pm} run typecheck     # the type check`)
   if (info.scripts.lint) lines.push(`${pm} run lint           # the linter`)
   if (info.scripts["format:check"]) lines.push(`${pm} run format:check # the formatting must not drift`)
-  if (info.scripts.test) lines.push(`${pm} test               # the unit tests`)
+  if (info.scripts.test) lines.push(`${pm} test               # the whole test command`)
+  for (const name of TEST_CATEGORIES) {
+    if (info.scripts[`test:${name}`]) lines.push(`${pm} run test:${name} # the ${name} tests`)
+  }
   if (info.scripts["test:a11y"]) lines.push(`${pm} run test:a11y    # the accessibility of the components`)
   lines.push("node scripts/check-design.mjs # the design gate")
   return lines.join("\n")
@@ -193,10 +196,13 @@ function securityBlock(): string {
 
 function flowBlock(info: ProjectInfo): string {
   const names = info.checks.map((check) => check.name).join(", ")
-  const test = info.testCommand ?? "the test command of the project"
-  return `The pipeline runs the test command (\`${test}\`) and then the checks from \`.opencode/flow.json\` (${names}). Every failure goes back to the implementer until it is fixed or the limit is reached. The checks are blocking: a change that does not pass them is not merged.
+  const categories = info.testCategories
+    .map((category) => `\`${category.command}\` (${category.name})`)
+    .join(", ")
+  const test = categories || (info.testCommand ? `\`${info.testCommand}\`` : "the test command of the project")
+  return `The pipeline runs the tests of this project in their categories (${test}) and then the checks from \`.opencode/flow.json\` (${names}). Every failure goes back to the implementer until it is fixed or the limit is reached. The tests and the checks are blocking: a change that does not pass them is not merged.
 
-The pipeline builds this project in a container and serves it under its own hostname. The test command and the checks run with these variables in the environment:
+The pipeline builds this project in a container and serves it under its own hostname. The tests and the checks run with these variables in the environment:
 
 - \`FLOW_DEV_URL\` — the URL of the preview of the worktree
 - \`FLOW_DEV_HOST\` — the hostname of the preview
