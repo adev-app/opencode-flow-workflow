@@ -14,14 +14,26 @@ import {
 } from "./github.ts"
 import { createHiddenInput } from "./hidden.ts"
 import { startDetachedMachineProxy } from "./proxy.ts"
-import type { CommandRunner } from "./runner.ts"
+import {
+  REQUIREMENT_ACTIONS,
+  checkRequirements,
+  describeRequirement,
+  installNodeOfficial,
+  readRequirementAnswers,
+  rememberRequirementAnswer,
+  type RequirementCheck,
+  type RequirementKey,
+} from "./requirements.ts"
+import { runShell, type CommandRunner } from "./runner.ts"
 import {
   SETUP_QUESTIONS,
   devDomainOf,
   detectDnsServer,
+  installDockerOfficial,
   missingSetupQuestions,
   proposeProjectsRoot,
   runMachineSetup,
+  validateAddress,
   validateDomain,
   validateDnsIp,
   validatePassword,
@@ -32,7 +44,15 @@ import {
   type Validation,
 } from "./setup.ts"
 import type { SetupConfig, SetupQuestion, SetupReport } from "./types.ts"
-import { WEB_SERVER_USER, WEB_UI_KEYS, webUiHostOf } from "./webui.ts"
+import {
+  WEB_SERVER_USER,
+  WEB_UI_DEFAULT_ADDRESS,
+  WEB_UI_DEFAULT_PORT,
+  WEB_UI_KEYS,
+  WEB_UI_PORT_QUESTION,
+  webUiHostOf,
+  webServerAnswers,
+} from "./webui.ts"
 
 /**
  * The guided setup of the machine.
@@ -214,6 +234,19 @@ export const WEB_UI_PASSWORD_QUESTION =
   "The password of the web UI of OpenCode (an empty answer keeps the password that is there)"
 
 /**
+ * The question of the port of the web server of the machine.
+ *
+ * The wizard asks it when no web server of the machine answers and the human
+ * wants the web UI to be started.
+ */
+export const WEB_UI_PORT_SETUP_QUESTION: SetupQuestion = {
+  key: "webUiPort",
+  question: WEB_UI_PORT_QUESTION,
+  example: String(WEB_UI_DEFAULT_PORT),
+  required: false,
+}
+
+/**
  * The report of the check of a token, without the token itself.
  *
  * The report names the account or the organization and the permissions that
@@ -257,6 +290,112 @@ export function currentSetup(configPath: string): SetupConfig {
   return asRecord(asRecord(readJsonFile(configPath)).setup) as SetupConfig
 }
 
+/** What the wizard did with the requirements of the machine. */
+type RequirementOutcome = {
+  key: RequirementKey
+  status: "installed" | "skipped" | "failed"
+  detail: string
+}
+
+/**
+ * Install a requirement of the machine with the installation of its vendor.
+ *
+ * The wizard never runs the package manager of the distribution: Docker comes
+ * with the official installation of Docker, and Node with the official script
+ * of Node.
+ */
+async function installRequirement(
+  check: RequirementCheck,
+  runner: CommandRunner,
+): Promise<{ ok: boolean; detail: string }> {
+  if (check.key === "docker") return installDockerOfficial(runner)
+  if (check.key === "typescript") return installNodeOfficial(runner)
+  return {
+    ok: false,
+    detail: `The wizard does not install ${check.name} by itself. ${check.manualSteps.join(" ")}`,
+  }
+}
+
+/**
+ * The questions of the requirements of the machine.
+ *
+ * They come before the first question of the setup: the human hears about a
+ * missing tool before the questions. Every missing thing gets a question of
+ * its own, and the answer of the human is remembered, so that a second run
+ * does not ask again.
+ */
+async function askRequirements(
+  reader: Reader,
+  output: NodeJS.WritableStream,
+  options: { runner: CommandRunner; stateDir: string },
+): Promise<RequirementOutcome[]> {
+  const checks = await checkRequirements(options.runner)
+  const missing = checks.filter((check) => !check.present)
+  const outcomes: RequirementOutcome[] = []
+  if (missing.length === 0) return outcomes
+
+  output.write("The wizard checks what the machine needs before it asks anything:\n")
+  for (const check of missing) {
+    output.write(`  - ${describeRequirement(check)}\n`)
+  }
+  output.write("\n")
+
+  const remembered = readRequirementAnswers(options.stateDir)
+  for (const check of missing) {
+    const known = remembered[check.key]
+    if (check.install === "none") {
+      // The root user cannot be installed: the wizard says what it cannot do
+      // without it.
+      outcomes.push({
+        key: check.key,
+        status: "skipped",
+        detail: `${check.name} is missing. ${check.purpose}. ${check.manualSteps.join(" ")}`,
+      })
+      continue
+    }
+    if (known?.answer === "no") {
+      outcomes.push({
+        key: check.key,
+        status: "skipped",
+        detail: `${check.name} was not installed: the human said no${known.at ? ` on ${known.at}` : ""}. ${check.purpose}.`,
+      })
+      continue
+    }
+    if (!known) {
+      const yes = await askYesNo(reader, output, check.question)
+      output.write("\n")
+      rememberRequirementAnswer(options.stateDir, check.key, yes ? "yes" : "no")
+      if (!yes) {
+        outcomes.push({
+          key: check.key,
+          status: "skipped",
+          detail: `${check.name} was not installed. ${check.purpose}.`,
+        })
+        continue
+      }
+    }
+    if (check.install === "manual") {
+      // The wizard never runs the package manager of the distribution: it
+      // gives the command to the human.
+      outcomes.push({
+        key: check.key,
+        status: "skipped",
+        detail: `The wizard does not run the package manager of the distribution. Install ${check.name} with: ${check.installCommand ?? check.manualSteps.join(" ")}`,
+      })
+      continue
+    }
+    const install = await installRequirement(check, options.runner)
+    outcomes.push({
+      key: check.key,
+      status: install.ok ? "installed" : "failed",
+      detail: install.ok
+        ? install.detail
+        : `${install.detail} ${check.purpose}.`,
+    })
+  }
+  return outcomes
+}
+
 /**
  * The guided setup.
  *
@@ -269,6 +408,7 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
   const hostsPath = options.hostsPath ?? ghHostsPath()
   const input = options.input ?? process.stdin
   const output = options.output ?? process.stdout
+  const runner = options.runner ?? runShell
 
   // The output of the interface goes through this writer, so that the
   // password of the proxy can be hidden while it is typed. The stars come
@@ -296,6 +436,10 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
   const answers: SetupAnswers = {}
 
   try {
+    // The requirements of the machine come before the first question: the
+    // human hears about a missing tool before the questions of the setup.
+    const requirements = await askRequirements(reader, output, { runner, stateDir })
+
     const domain = await askValidated(reader, output, SETUP_QUESTIONS[0]!, setup.domain, validateDomain)
     if (domain) answers.domain = domain
 
@@ -350,17 +494,49 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     }
 
     // The web UI of OpenCode. It is a service of the machine and not a
-    // preview: no container, no image and no build.
+    // preview: no container, no image and no build. The wizard asks about it
+    // only when there is one.
     const webUiHost = webUiHostOf(answers.domain ?? setup.domain ?? "")
-    const serveWebUi = await askYesNo(
-      reader,
-      output,
-      `The web UI of OpenCode should be served under ${webUiHost}`,
-    )
-    output.write("\n")
+    const webUiAddress = setup.webUiAddress ?? WEB_UI_DEFAULT_ADDRESS
+    const address = validateAddress(webUiAddress)
+    let webUiPort: number | undefined
+    let webUiThere = address.ok
+      ? await webServerAnswers(runner, address.value, setup.webUiPort ?? WEB_UI_DEFAULT_PORT)
+      : false
+    if (!webUiThere) {
+      // No web server of the machine answers: the human decides whether the
+      // web UI should be started, and on which port.
+      const start = await askYesNo(
+        reader,
+        output,
+        "The web UI of OpenCode does not answer on this machine. Should it be started?",
+      )
+      output.write("\n")
+      if (start) {
+        const port = await askValidated(
+          reader,
+          output,
+          WEB_UI_PORT_SETUP_QUESTION,
+          String(setup.webUiPort ?? WEB_UI_DEFAULT_PORT),
+          validatePort,
+        )
+        if (port !== undefined) webUiPort = port
+        webUiThere = true
+      }
+    }
+    let serveWebUi = false
+    if (webUiThere) {
+      serveWebUi = await askYesNo(
+        reader,
+        output,
+        `The web UI of OpenCode should be served under ${webUiHost}`,
+      )
+      output.write("\n")
+    }
     const remove: string[] = []
     if (serveWebUi) {
       answers.webUiHost = webUiHost
+      if (webUiPort !== undefined) answers.webUiPort = webUiPort
       const user = await askOptional(
         reader,
         output,
@@ -392,7 +568,7 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
         answers.webUiPassword = webUiPasswordResult.value
         break
       }
-    } else {
+    } else if (webUiThere) {
       // The human does not want the web UI: its settings go away.
       remove.push(...WEB_UI_KEYS)
     }
@@ -451,9 +627,12 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     output.write(
       `  password:      ${answers.proxyPassword ? "yes" : setup.proxyPassword ? "yes (unchanged)" : "no"}\n`,
     )
-    output.write(
-      `  web UI:        ${serveWebUi ? (answers.webUiHost ?? setup.webUiHost ?? webUiHost) : "not served"}\n`,
-    )
+    const webUiState = serveWebUi
+      ? (answers.webUiHost ?? setup.webUiHost ?? webUiHost)
+      : webUiThere
+        ? "not served"
+        : "not there (nothing changed)"
+    output.write(`  web UI:        ${webUiState}\n`)
     output.write(
       `  github token:  ${newToken ? "yes" : setup.githubAccount || setup.githubOrganization ? "yes (unchanged)" : "no"}\n`,
     )
@@ -488,7 +667,14 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       stateDir,
       // The human has already confirmed the settings with the question
       // above. The steps that change the machine still ask again.
-      consent: { writeConfig: true },
+      consent: {
+        writeConfig: true,
+        // The requirements were asked before the questions of the setup: the
+        // wizard never asks about Docker twice.
+        ...(requirements.some((outcome) => outcome.key === "docker")
+          ? { installDocker: false }
+          : {}),
+      },
       // An answer that is different from the one that is already there is a
       // change the human asked for. A key is never overwritten silently.
       overwrite: changedKeys(setup, answers),
@@ -506,6 +692,20 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     }
 
     const report = await runMachineSetup(answers, setupOptions)
+
+    // The requirements of the machine are part of the report of the wizard.
+    // A missing thing is a question and not an error: the machine keeps
+    // working with what it has.
+    for (const outcome of requirements) {
+      const action = REQUIREMENT_ACTIONS[outcome.key]
+      if (outcome.status === "installed") {
+        report.done.push({ action, ok: true, detail: outcome.detail })
+      } else if (outcome.status === "skipped") {
+        report.skipped.push({ action, ok: true, detail: outcome.detail })
+      } else {
+        report.warnings.push({ action, ok: false, detail: outcome.detail })
+      }
+    }
 
     // The token of GitHub goes into the file of the GitHub CLI, outside of
     // every repository. The entries of other accounts stay as they are.

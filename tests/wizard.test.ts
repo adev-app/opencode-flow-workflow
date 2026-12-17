@@ -24,30 +24,75 @@ function githubAnswer(body: string, status = 200, headers: Record<string, string
  * their commands are stubbed, so that the tests need neither Docker nor the
  * network nor a token. The other commands run for real: openssl makes the
  * certificate of the machine, and it is a local program.
+ *
+ * The check of the requirements is stubbed too, so that the questions of the
+ * wizard are the same on every machine that runs the tests.
  */
 function machineWithout(github = githubAnswer(JSON.stringify({ login: "my-user" }), 200, { "x-oauth-scopes": "repo, read:org" })): CommandRunner {
-  return async (command, options) => {
-    if (/^(docker|systemctl|service)\s/.test(command)) {
-      return {
-        ok: false,
-        exitCode: 127,
-        output: `${command}: command not found`,
-        timedOut: false,
+  return machineRunner({ github })
+}
+
+/**
+ * The runner of a machine, with the answers of the machine.
+ *
+ * The tools of the requirements answer with the version that the machine has,
+ * so that the questions of the wizard do not depend on the machine that runs
+ * the tests.
+ */
+function machineRunner(options: {
+  /** The answer of the API of GitHub. */
+  github?: string
+  /** The tools that are not on the machine. */
+  missing?: string[]
+  /** The web server of the machine does not answer. */
+  withoutWebServer?: boolean
+} = {}): CommandRunner {
+  const github =
+    options.github ?? githubAnswer(JSON.stringify({ login: "my-user" }), 200, { "x-oauth-scopes": "repo, read:org" })
+  const missing = new Set(options.missing ?? [])
+  const found = (output: string) => ({ ok: true, exitCode: 0, output, timedOut: false })
+  const absent = (command: string) => ({
+    ok: false,
+    exitCode: 127,
+    output: `${command}: command not found`,
+    timedOut: false,
+  })
+  return async (command, options_) => {
+    if (missing.has(command)) return absent(command)
+    if (command === "git --version") return found("git version 2.43.0")
+    if (command === "openssl version") return found("OpenSSL 3.0.13 27 Jan 2024")
+    if (command === "curl --version") return found("curl 8.5.0")
+    if (command === "node --version") return found("v22.6.0")
+    if (command === "bun --version" || command === "deno --version") return absent(command)
+    // The web server of the machine: the wizard asks it before it asks about
+    // the web UI.
+    if (command.includes("--max-time")) {
+      if (options.withoutWebServer) {
+        return { ok: false, exitCode: 7, output: "Failed to connect to the machine", timedOut: false }
       }
+      return found("")
     }
-    if (command.startsWith("curl")) {
-      return {
-        ok: true,
-        exitCode: 0,
-        output: github,
-        timedOut: false,
-      }
-    }
-    return runShell(command, options)
+    if (command.startsWith("curl")) return found(github)
+    if (/^(docker|systemctl|service)\s/.test(command)) return absent(command)
+    return runShell(command, options_)
   }
 }
 
 const withoutDockerOrNetwork = machineWithout()
+
+/**
+ * The answers of the wizard.
+ *
+ * The wizard asks about the requirements of the machine before the questions
+ * of the setup: the first answer is the one about Docker.
+ */
+function inputFrom(
+  answers: string[],
+  options: { requirements?: string[] } = {},
+): Readable {
+  const lines = [...(options.requirements ?? ["n"]), ...answers]
+  return Readable.from(lines.map((answer) => `${answer}\n`))
+}
 
 /** A DNS server that knows the domain and points it at the machine. */
 async function resolveDns(server: string, name: string): Promise<string[]> {
@@ -79,7 +124,7 @@ describe("the guided setup of the machine", () => {
     const projectsRoot = join(directory, "projects")
 
     const answers = ["local.test", "127.0.0.1", projectsRoot, "443", "80", "secret-password", "n", "", "", "y", "n", "n"]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream, text } = sink()
 
     const report = await runWizard({
@@ -128,7 +173,7 @@ describe("the guided setup of the machine", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream, text } = sink()
 
     await runWizard({
@@ -159,10 +204,16 @@ describe("the guided setup of the machine", () => {
 
     // The first run has no DNS server yet: the wizard asks for the address.
     // The second one has one: the wizard asks whether it is the right one.
+    // The second run does not ask about Docker: the answer of the first run
+    // is remembered.
     const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "n", "", "", "y", "n", "n"]
     const second = ["", "y", join(directory, "projects"), "443", "80", "", "n", "", "", "y", "n", "n"]
-    for (const answers of [first, second]) {
-      const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const runs = [
+      { answers: first, requirements: ["n"] },
+      { answers: second, requirements: [] },
+    ]
+    for (const run of runs) {
+      const input = inputFrom(run.answers, { requirements: run.requirements })
       const { stream } = sink()
       await runWizard({
         input: input as unknown as NodeJS.ReadableStream,
@@ -206,7 +257,7 @@ describe("the guided setup of the machine", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream } = sink()
 
     await runWizard({
@@ -254,7 +305,7 @@ describe("the guided setup of the machine", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream } = sink()
 
     const report = await runWizard({
@@ -297,7 +348,7 @@ describe("the DNS server of the machine", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream, text } = sink()
 
     await runWizard({
@@ -338,7 +389,7 @@ describe("the DNS server of the machine", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream, text } = sink()
 
     await runWizard({
@@ -379,7 +430,7 @@ describe("the DNS server of the machine", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream } = sink()
 
     await runWizard({
@@ -420,7 +471,7 @@ describe("the DNS server of the machine", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream } = sink()
 
     await runWizard({
@@ -460,7 +511,7 @@ describe("the token of GitHub", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream, text } = sink()
 
     await runWizard({
@@ -522,7 +573,7 @@ describe("the token of GitHub", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream } = sink()
 
     await runWizard({
@@ -569,7 +620,7 @@ describe("the token of GitHub", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream } = sink()
 
     await runWizard({
@@ -620,7 +671,7 @@ describe("the token of GitHub", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream } = sink()
 
     await runWizard({
@@ -659,7 +710,7 @@ describe("the token of GitHub", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream, text } = sink()
 
     await runWizard({
@@ -701,7 +752,7 @@ describe("the web UI of OpenCode", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream, text } = sink()
 
     const report = await runWizard({
@@ -756,7 +807,7 @@ describe("the web UI of OpenCode", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream, text } = sink()
 
     await runWizard({
@@ -804,8 +855,12 @@ describe("the web UI of OpenCode", () => {
       "n",
     ]
     const second = ["", "y", "", "", "", "", "y", "", "", "", "", "y", "n", "n"]
-    for (const answers of [first, second]) {
-      const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const runs = [
+      { answers: first, requirements: ["n"] },
+      { answers: second, requirements: [] },
+    ]
+    for (const run of runs) {
+      const input = inputFrom(run.answers, { requirements: run.requirements })
       const { stream } = sink()
       await runWizard({
         input: input as unknown as NodeJS.ReadableStream,
@@ -863,7 +918,7 @@ describe("the web UI of OpenCode", () => {
       "n",
       "n",
     ]
-    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const input = inputFrom(answers)
     const { stream } = sink()
 
     const report = await runWizard({
@@ -888,5 +943,241 @@ describe("the web UI of OpenCode", () => {
 
     const webUi = report.done.find((entry) => entry.action === "web UI")
     expect(webUi?.detail).toContain("not served any more")
+  })
+
+  it("asks whether the web UI should be started when no web server answers", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      // The web server of the machine does not answer.
+      "y",
+      "9999",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = inputFrom(answers)
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineRunner({ withoutWebServer: true }),
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("The web UI of OpenCode does not answer on this machine")
+    expect(text()).toContain("Should it be started?")
+    expect(text()).toContain("The port of the web server of the machine")
+    // The human does not want the web UI under the subdomain.
+    expect(text()).toContain("The web UI of OpenCode should be served under opencode.local.test")
+  })
+
+  it("changes nothing when there is no web UI and the human does not want one", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      // The human does not want the web UI to be started.
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = inputFrom(answers)
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineRunner({ withoutWebServer: true }),
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("Should it be started?")
+    // There is no web UI: the wizard does not ask where it should be served.
+    expect(text()).not.toContain("should be served under")
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: Record<string, unknown>
+    }
+    expect(config.setup.webUiHost).toBeUndefined()
+    expect(config.setup.webUiUser).toBeUndefined()
+    expect(config.setup.webUiPassword).toBeUndefined()
+    expect(config.setup.webUiPort).toBeUndefined()
+  })
+})
+
+describe("the requirements of the machine", () => {
+  it("asks one question for every missing thing", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      // The requirements of the machine come first.
+      "n",
+      "n",
+      "n",
+      "n",
+      "n",
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = inputFrom(answers, { requirements: [] })
+    const { stream, text } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineRunner({
+        missing: [
+          "git --version",
+          "openssl version",
+          "curl --version",
+          "docker --version",
+          "node --version",
+          "bun --version",
+          "deno --version",
+          "npx --version",
+        ],
+      }),
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    // Every missing thing is named with the command that installs it.
+    expect(text()).toContain("git is missing")
+    expect(text()).toContain("openssl is missing")
+    expect(text()).toContain("curl is missing")
+    expect(text()).toContain("Docker is missing")
+    expect(text()).toContain("a runtime that understands TypeScript is missing")
+    expect(text()).toContain("get.docker.com")
+    expect(text()).toContain("nodejs.org/install.sh")
+
+    // And every missing thing gets a question of its own.
+    expect(text()).toContain("May git be installed?")
+    expect(text()).toContain("May openssl be installed?")
+    expect(text()).toContain("May curl be installed?")
+    expect(text()).toContain("May Docker be installed with the official installation of Docker?")
+    expect(text()).toContain("May Node be installed with the official script of Node?")
+
+    // A missing thing is a question and not an error.
+    expect(report.failed.length).toBe(0)
+    const git = report.skipped.find((entry) => entry.action === "requirement git")
+    expect(git?.detail).toContain("was not installed")
+  })
+
+  it("does not ask again about a thing that the human said no to", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    // The second run finds the settings of the machine: it asks whether the
+    // DNS server is the right one.
+    const secondAnswers = [
+      "",
+      "y",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+
+    const first = inputFrom(answers)
+    const firstSink = sink()
+    await runWizard({
+      input: first as unknown as NodeJS.ReadableStream,
+      output: firstSink.stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+    expect(firstSink.text()).toContain("May Docker be installed")
+
+    // The second run remembers the answer: it does not ask again.
+    const second = inputFrom(secondAnswers, { requirements: [] })
+    const secondSink = sink()
+    const report = await runWizard({
+      input: second as unknown as NodeJS.ReadableStream,
+      output: secondSink.stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(secondSink.text()).not.toContain("May Docker be installed")
+    const docker = report.skipped.find((entry) => entry.action === "requirement docker")
+    expect(docker?.detail).toContain("the human said no")
   })
 })

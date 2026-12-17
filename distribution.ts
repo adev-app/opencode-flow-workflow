@@ -167,3 +167,28 @@ export function trustStoreOf(distribution: Distribution | undefined): TrustStore
       return updateCaCertificatesTrustStore(distribution)
   }
 }
+
+/**
+ * The command that installs a tool with the package manager of the
+ * distribution.
+ *
+ * The wizard never runs it: the packages of the distribution are not its
+ * business. The command is there for the human.
+ */
+export function packageInstallCommand(distribution: Distribution | undefined, tool: string): string {
+  switch (distribution?.family) {
+    case "rhel":
+      return `sudo dnf install ${tool}`
+    case "alpine":
+      return `sudo apk add ${tool}`
+    case "suse":
+      return `sudo zypper install ${tool}`
+    case "arch":
+      return `sudo pacman -S ${tool}`
+    case "debian":
+      return `sudo apt install ${tool}`
+    case "other":
+    case undefined:
+      return `sudo apt install ${tool}`
+  }
+}
