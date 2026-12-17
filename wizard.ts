@@ -12,6 +12,7 @@ import {
   writeGithubSecret,
   type GithubCheck,
 } from "./github.ts"
+import { createHiddenInput } from "./hidden.ts"
 import { startDetachedMachineProxy } from "./proxy.ts"
 import type { CommandRunner } from "./runner.ts"
 import {
@@ -270,29 +271,26 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
   const output = options.output ?? process.stdout
 
   // The output of the interface goes through this writer, so that the
-  // password of the proxy can be hidden while it is typed.
-  const mute = { active: false }
+  // password of the proxy can be hidden while it is typed. The stars come
+  // from the line of the interface: the terminal sends three characters for
+  // a backspace, and only one of them is a character of the secret.
+  let interface_: Interface | undefined
+  const hidden = createHiddenInput(output, { typed: () => interface_?.line.length ?? 0 })
   const forward = new Writable({
     write(chunk, _encoding, callback) {
-      const text = chunk.toString()
-      if (mute.active) {
-        const typed = text.replace(/[\r\n]/g, "")
-        if (typed.length > 0) output.write("*".repeat(typed.length))
-        if (text.includes("\n")) output.write("\n")
-      } else {
-        output.write(text)
-      }
+      hidden.write(chunk.toString())
       callback()
     },
   })
-  const interface_ = createInterface({
+  const rl = createInterface({
     input,
     output: forward,
     // A terminal shows what the human types. A pipe does not, and every line
     // of it is an answer of its own.
     terminal: (input as { isTTY?: boolean }).isTTY === true,
   })
-  const reader = new Reader(interface_)
+  interface_ = rl
+  const reader = new Reader(rl)
 
   const setup = currentSetup(configPath)
   const answers: SetupAnswers = {}
@@ -340,9 +338,9 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     if (httpPort !== undefined) answers.httpPort = httpPort
 
     output.write(`${SETUP_QUESTIONS[5]!.question}: `)
-    mute.active = true
+    hidden.active = true
     const password = (await reader.next()).trim()
-    mute.active = false
+    hidden.active = false
     output.write("\n")
     const passwordResult = validatePassword(password)
     if (!passwordResult.ok) {
@@ -374,9 +372,9 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       // empty answer keeps the password that is there.
       for (;;) {
         output.write(`${WEB_UI_PASSWORD_QUESTION}: `)
-        mute.active = true
+        hidden.active = true
         const webUiPassword = (await reader.next()).trim()
-        mute.active = false
+        hidden.active = false
         output.write("\n")
         if (!webUiPassword) {
           if (setup.webUiPassword) break
@@ -402,9 +400,9 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     // The token of GitHub. It is asked with a hidden input, because it is a
     // secret, and an empty answer keeps the token that is there.
     output.write("The GitHub token (an empty answer keeps the token that is there): ")
-    mute.active = true
+    hidden.active = true
     const token = (await reader.next()).trim()
-    mute.active = false
+    hidden.active = false
     output.write("\n")
 
     const organization = await askOptional(
@@ -536,7 +534,7 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     }
     return report
   } finally {
-    interface_.close()
+    rl.close()
   }
 }
 
