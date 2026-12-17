@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
@@ -6,12 +6,15 @@ import {
   mergeSetupAnswers,
   missingSetupQuestions,
   proposeProjectsRoot,
+  validateAddress,
   validateAnswers,
   validateDomain,
   validateDnsIp,
+  validateHost,
   validatePassword,
   validatePort,
   validateProjectsRoot,
+  validateUserName,
   writeMachineConfig,
 } from "../setup.ts"
 
@@ -123,6 +126,57 @@ describe("the validation of the wizard", () => {
     // The folder of the human, when the shared one cannot be created.
     expect(proposeProjectsRoot({ home: "/home/you", canCreate: () => false })).toBe("/home/you/projects")
   })
+
+  it("takes a host of the machine", () => {
+    const result = validateHost("opencode.local.test")
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.value).toBe("opencode.local.test")
+    expect(validateHost("opencode").ok).toBe(false)
+    expect(validateHost("opencode_local.test").ok).toBe(false)
+  })
+
+  it("takes a user name that Basic Auth can carry", () => {
+    const result = validateUserName("flow")
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.value).toBe("flow")
+    expect(validateUserName("").ok).toBe(false)
+    // The user name and the password of Basic Auth are separated by a colon.
+    const colon = validateUserName("flow:secret")
+    expect(colon.ok).toBe(false)
+    if (!colon.ok) expect(colon.reason).toContain("colon")
+  })
+
+  it("takes an address of the web server of the machine", () => {
+    expect(validateAddress("10.10.10.27").ok).toBe(true)
+    expect(validateAddress("::1").ok).toBe(true)
+    expect(validateAddress("opencode.internal").ok).toBe(true)
+    expect(validateAddress("").ok).toBe(false)
+    expect(validateAddress("10.10.10.27:9999").ok).toBe(false)
+  })
+
+  it("takes the answers of the web UI of OpenCode", () => {
+    const { values, questions } = validateAnswers({
+      webUiHost: "opencode.local.test",
+      webUiUser: "flow",
+      webUiPassword: "secret-password",
+      webUiAddress: "10.10.10.27",
+      webUiPort: 9999,
+    })
+    expect(questions.length).toBe(0)
+    expect(values.webUiHost).toBe("opencode.local.test")
+    expect(values.webUiUser).toBe("flow")
+    expect(values.webUiPassword).toBe("secret-password")
+    expect(values.webUiAddress).toBe("10.10.10.27")
+    expect(values.webUiPort).toBe(9999)
+  })
+
+  it("says that the password of the web UI is too short", () => {
+    const { values, questions } = validateAnswers({ webUiPassword: "short" })
+    expect(values.webUiPassword).toBeUndefined()
+    expect(questions.length).toBe(1)
+    expect(questions[0]?.key).toBe("webUiPassword")
+    expect(questions[0]?.reason).toContain("8 characters")
+  })
 })
 
 describe("the merge of the settings of the machine", () => {
@@ -195,5 +249,43 @@ describe("the merge of the settings of the machine", () => {
     const merge = mergeSetupAnswers(JSON.parse(content), { domain: "local.test" })
     expect(merge.changed).toEqual([])
     expect(readFileSync(path, "utf8")).toBe(content)
+  })
+
+  it("takes a key away when the human asks for it", () => {
+    const merge = mergeSetupAnswers(
+      { setup: { domain: "local.test", webUiHost: "opencode.local.test", webUiPassword: "secret" } },
+      { domain: "local.test" },
+      { remove: ["webUiHost", "webUiPassword"] },
+    )
+    expect(merge.removed).toEqual(["webUiHost", "webUiPassword"])
+    expect(merge.setup.webUiHost).toBeUndefined()
+    expect(merge.setup.webUiPassword).toBeUndefined()
+    expect(merge.setup.domain).toBe("local.test")
+  })
+
+  it("keeps a key that the human did not ask to take away", () => {
+    const merge = mergeSetupAnswers(
+      { setup: { domain: "local.test", webUiHost: "opencode.local.test" } },
+      { domain: "local.test" },
+      { remove: ["webUiPassword"] },
+    )
+    expect(merge.removed).toEqual([])
+    expect(merge.setup.webUiHost).toBe("opencode.local.test")
+  })
+
+  it("keeps the file of the machine with the mode 0600 when it holds a password", () => {
+    const directory = temporaryDirectory()
+    const path = join(directory, "flow.json")
+    writeFileSync(path, JSON.stringify({ setup: { domain: "local.test" } }, null, 2))
+    chmodSync(path, 0o644)
+
+    const written = writeMachineConfig(path, {
+      setup: { domain: "local.test", webUiPassword: "secret-password" },
+    })
+    expect(written.mode).toBe(0o600)
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+
+    const without = writeMachineConfig(path, { setup: { domain: "local.test" } })
+    expect(without.mode).toBe(0o600)
   })
 })

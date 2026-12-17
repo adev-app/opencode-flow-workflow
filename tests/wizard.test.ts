@@ -78,7 +78,7 @@ describe("the guided setup of the machine", () => {
     const stateDir = join(directory, "state")
     const projectsRoot = join(directory, "projects")
 
-    const answers = ["local.test", "127.0.0.1", projectsRoot, "443", "80", "secret-password", "", "", "y", "n", "n"]
+    const answers = ["local.test", "127.0.0.1", projectsRoot, "443", "80", "secret-password", "n", "", "", "y", "n", "n"]
     const input = Readable.from(answers.map((answer) => `${answer}\n`))
     const { stream, text } = sink()
 
@@ -121,6 +121,7 @@ describe("the guided setup of the machine", () => {
       "443",
       "80",
       "",
+      "n",
       "",
       "",
       "y",
@@ -158,8 +159,8 @@ describe("the guided setup of the machine", () => {
 
     // The first run has no DNS server yet: the wizard asks for the address.
     // The second one has one: the wizard asks whether it is the right one.
-    const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "", "", "y", "n", "n"]
-    const second = ["", "y", join(directory, "projects"), "443", "80", "", "", "", "y", "n", "n"]
+    const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "n", "", "", "y", "n", "n"]
+    const second = ["", "y", join(directory, "projects"), "443", "80", "", "n", "", "", "y", "n", "n"]
     for (const answers of [first, second]) {
       const input = Readable.from(answers.map((answer) => `${answer}\n`))
       const { stream } = sink()
@@ -198,6 +199,7 @@ describe("the guided setup of the machine", () => {
       "443",
       "80",
       "",
+      "n",
       "",
       "",
       "y",
@@ -245,6 +247,7 @@ describe("the guided setup of the machine", () => {
       "443",
       "80",
       "",
+      "n",
       "",
       "",
       "y",
@@ -287,6 +290,7 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "n",
       "",
       "",
       "y",
@@ -327,6 +331,7 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "n",
       "",
       "",
       "y",
@@ -367,6 +372,7 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "n",
       "",
       "",
       "y",
@@ -407,6 +413,7 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "n",
       "",
       "",
       "y",
@@ -446,6 +453,7 @@ describe("the token of GitHub", () => {
       "443",
       "80",
       "",
+      "n",
       "ghp_secret",
       "",
       "y",
@@ -507,6 +515,7 @@ describe("the token of GitHub", () => {
       "443",
       "80",
       "",
+      "n",
       "ghp_secret",
       "",
       "y",
@@ -553,6 +562,7 @@ describe("the token of GitHub", () => {
       "443",
       "80",
       "",
+      "n",
       "gho_secret",
       "my-org",
       "y",
@@ -603,6 +613,7 @@ describe("the token of GitHub", () => {
       "443",
       "80",
       "",
+      "n",
       "",
       "",
       "y",
@@ -641,6 +652,7 @@ describe("the token of GitHub", () => {
       "443",
       "80",
       "",
+      "n",
       "ghp_secret",
       "",
       "y",
@@ -666,5 +678,215 @@ describe("the token of GitHub", () => {
     expect(text()).toContain("did not accept")
     expect(text()).not.toContain("ghp_secret")
     expect(existsSync(hostsPath)).toBe(false)
+  })
+})
+
+describe("the web UI of OpenCode", () => {
+  it("asks whether it is served and writes the user name and the password", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "flow",
+      "secret-password",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream, text } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("The web UI of OpenCode should be served under opencode.local.test")
+    expect(text()).toContain("The user name of the web UI of OpenCode")
+    expect(text()).toContain("The password of the web UI of OpenCode")
+    // The password of the web UI never appears in the output.
+    expect(text()).not.toContain("secret-password")
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { webUiHost?: string; webUiUser?: string; webUiPassword?: string }
+    }
+    expect(config.setup.webUiHost).toBe("opencode.local.test")
+    expect(config.setup.webUiUser).toBe("flow")
+    expect(config.setup.webUiPassword).toBe("secret-password")
+
+    // The file of the machine holds a password: it belongs to the human alone.
+    expect(statSync(configPath).mode & 0o777).toBe(0o600)
+
+    const webUi = report.done.find((entry) => entry.action === "web UI")
+    expect(webUi).toBeTruthy()
+    expect(webUi?.detail).toContain("opencode.local.test")
+    expect(webUi?.detail).toContain("10.10.10.27:9999")
+  })
+
+  it("stores nothing when the human says that it is not served", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("The web UI of OpenCode should be served under opencode.local.test")
+    // The user name and the password are not asked when the answer is no.
+    expect(text()).not.toContain("The user name of the web UI of OpenCode")
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: Record<string, unknown>
+    }
+    expect(config.setup.webUiHost).toBeUndefined()
+    expect(config.setup.webUiUser).toBeUndefined()
+    expect(config.setup.webUiPassword).toBeUndefined()
+  })
+
+  it("keeps the password that is there when the answer is empty", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const first = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "y",
+      "flow",
+      "secret-password",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const second = ["", "y", "", "", "", "", "y", "", "", "", "", "y", "n", "n"]
+    for (const answers of [first, second]) {
+      const input = Readable.from(answers.map((answer) => `${answer}\n`))
+      const { stream } = sink()
+      await runWizard({
+        input: input as unknown as NodeJS.ReadableStream,
+        output: stream as unknown as NodeJS.WritableStream,
+        configPath,
+        stateDir: join(directory, "state"),
+        hostsPath: join(directory, "gh", "hosts.yml"),
+        runner: withoutDockerOrNetwork,
+        resolveDns,
+        detectDns: () => undefined,
+        machineIps: ["10.10.10.20"],
+        startProxy,
+      })
+    }
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { webUiHost?: string; webUiUser?: string; webUiPassword?: string }
+    }
+    expect(config.setup.webUiHost).toBe("opencode.local.test")
+    expect(config.setup.webUiUser).toBe("flow")
+    expect(config.setup.webUiPassword).toBe("secret-password")
+  })
+
+  it("takes the settings of the web UI away when the human says that it is not served", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          setup: {
+            domain: "local.test",
+            dnsIp: "127.0.0.1",
+            projectsRoot: join(directory, "projects"),
+            webUiHost: "opencode.local.test",
+            webUiUser: "flow",
+            webUiPassword: "secret-password",
+          },
+        },
+        null,
+        2,
+      ),
+    )
+    const answers = [
+      "",
+      "y",
+      "",
+      "",
+      "",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: Record<string, unknown>
+    }
+    expect(config.setup.webUiHost).toBeUndefined()
+    expect(config.setup.webUiUser).toBeUndefined()
+    expect(config.setup.webUiPassword).toBeUndefined()
+
+    const webUi = report.done.find((entry) => entry.action === "web UI")
+    expect(webUi?.detail).toContain("not served any more")
   })
 })
