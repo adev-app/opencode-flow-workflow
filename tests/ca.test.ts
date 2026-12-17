@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { certificateExpiry, ensureCertificateAuthority } from "../ca.ts"
+import { certificateExpiry, ensureCertificateAuthority, installTrustedCertificate } from "../ca.ts"
 import { runShell } from "../runner.ts"
 
 function temporaryDirectory(): string {
@@ -82,5 +82,22 @@ describe("the certificate authority of the machine", () => {
     expect(expiry).toBeInstanceOf(Date)
     expect((expiry?.getTime() ?? 0) > Date.now()).toBe(true)
     expect(authority.expiresAt).toBeTruthy()
+  })
+
+  it("prints the steps of the trust store when the plugin may not change it", async () => {
+    const dir = temporaryDirectory()
+    const authority = await ensureCertificateAuthority({
+      dir,
+      domain: "local.test",
+      devDomain: "dev.local.test",
+    })
+    const trust = await installTrustedCertificate({
+      certPath: authority.paths.caCert,
+      uid: 1000,
+      platform: "linux",
+    })
+    expect(trust.ok).toBe(false)
+    expect(trust.manualSteps.length).toBeGreaterThan(0)
+    expect(trust.manualSteps.join(" ")).toContain("update-ca-certificates")
   })
 })

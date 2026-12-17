@@ -224,8 +224,12 @@ if [ "$WIZARD" = "yes" ]; then
     fi
   elif command -v deno >/dev/null 2>&1; then
     deno run --allow-read --allow-write --allow-env --allow-run "$WIZARD_ENTRY"
+  elif command -v npx >/dev/null 2>&1; then
+    say "  the wizard needs a runtime for the TypeScript of the plugin, it uses tsx for that."
+    say "  tsx comes from the network and is only used for the wizard."
+    npx -y tsx "$WIZARD_ENTRY"
   else
-    say "  no runtime for the TypeScript of the plugin was found (bun, node 22.6 or newer, deno)."
+    say "  no runtime for the TypeScript of the plugin was found (bun, node 22.6 or newer, deno, npx)."
     say "  The setup can also be done from OpenCode: ask the orchestrator to set the machine up."
     say "  The answers are the local domain, the IP of the local DNS server, the folder of the"
     say "  projects, and optionally the HTTPS and HTTP ports and the password of the proxy."

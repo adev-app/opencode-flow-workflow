@@ -166,385 +166,395 @@ function routesText(routes: PreviewRoute[]): string {
   return lines.join("\n")
 }
 
+/**
+ * The tools of the plugin.
+ *
+ * They are added to the editor of OpenCode. The function is exported, so
+ * that the surface of the tools can be checked without a server.
+ */
+export function addTools(ctx: Ctx): (editor: any) => void {
+  return (editor: any) => {
+    editor.add({
+      name: "flow_init",
+      description:
+        "Set a project up for the flow: the configuration .opencode/flow.json, the project conventions, the design gate and the project instructions. It detects the stack and the commands of the project. Existing files are never overwritten. Call it before flow_start in a project that has no .opencode/flow.json yet.",
+      options: { codemode: false },
+      input: {
+        type: "object",
+        properties: {
+          force: {
+            type: "boolean",
+            description: "Overwrite the files that already exist. Off by default.",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input: any, context: any) => {
+        const gate = setupGateMessage()
+        if (gate) return { content: gate }
+        const session = await ctx.session.get({ sessionID: context.sessionID })
+        const projectDir = session?.location?.directory ?? ctx.location?.directory
+        if (!projectDir) return { content: "The project of this session is unknown." }
+        const report = scaffoldProject(projectDir, { force: input?.force === true })
+        const lines = [`The project ${projectDir} is ready for the flow.`]
+        if (report.created.length > 0) lines.push(`Created: ${report.created.join(", ")}`)
+        if (report.skipped.length > 0) lines.push(`Kept as they are: ${report.skipped.join(", ")}`)
+        for (const note of report.notes) lines.push(`Note: ${note}`)
+        lines.push(`Test command: ${report.info.testCommand ?? "not found, the flow will ask"}`)
+        lines.push(`Checks: ${report.info.checks.map((check) => check.name).join(", ")}`)
+        return { content: lines.join("\n") }
+      },
+    })
+
+    editor.add({
+      name: "flow_start",
+      description:
+        "Start a task through the flow pipeline: it creates a git worktree, runs the implementer, the tests, the project checks and the reviewer, and merges the result when the reviewer approves. Call it only after the human approved the task spec.",
+      options: { codemode: false },
+      input: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "Short title of the task, used for the branch and the commit message" },
+          goal: { type: "string", description: "What must be true when the task is done" },
+          acceptanceCriteria: {
+            type: "array",
+            items: { type: "string" },
+            description: "Checkable statements, one per line",
+          },
+          constraints: { type: "array", items: { type: "string" } },
+          outOfScope: { type: "array", items: { type: "string" } },
+          testCommand: {
+            type: "string",
+            description: "Optional. Overrides the test command of the project",
+          },
+          limits: {
+            type: "object",
+            description:
+              "Optional. The limits of this task. They win over the limits of the configuration and apply to this task only.",
+            properties: {
+              maxFixRounds: {
+                type: "number",
+                description: "How often the implementer may fix a failing test or check",
+              },
+              maxReviewRounds: {
+                type: "number",
+                description: "How often the reviewer may send the change back",
+              },
+              stepTimeoutMs: {
+                type: "number",
+                description: "The milliseconds a step of the pipeline may take",
+              },
+            },
+            additionalProperties: false,
+          },
+          notes: { type: "string", description: "Optional. Additional context for the implementer" },
+        },
+        required: ["title", "goal", "acceptanceCriteria"],
+        additionalProperties: false,
+      },
+      execute: async (input: any, context: any) => {
+        const spec = specFromInput(input)
+        if (!spec.goal) return { content: "The task needs a goal." }
+        if (spec.acceptanceCriteria.length === 0) {
+          return { content: "The task needs at least one acceptance criterion." }
+        }
+
+        const gate = setupGateMessage()
+        if (gate) return { content: gate }
+
+        await ctx.permission.assert({
+          sessionID: context.sessionID,
+          agent: context.agent,
+          source: { type: "tool", messageID: context.messageID, id: context.id },
+          action: "flow.start",
+          resources: [spec.title],
+        })
+
+        const session = await ctx.session.get({ sessionID: context.sessionID })
+        const projectDir = session?.location?.directory ?? ctx.location?.directory
+        const projectID = session?.projectID ?? ctx.location?.project?.id
+        if (!projectDir || !projectID) {
+          return { content: "The project of this session is unknown, the flow cannot start." }
+        }
+
+        // The worker sessions inherit the model of the orchestrator session,
+        // so that they can answer even when the server has no default model.
+        let model = session?.model ?? undefined
+        if (!model) {
+          try {
+            model = (await ctx.model.default()) ?? undefined
+          } catch {}
+        }
+
+        const slug = slugify(spec.title)
+        // A project without a flow configuration is set up on the fly, so
+        // that a task can start in a new project without manual work.
+        const scaffolded = hasFlowConfig(projectDir)
+          ? undefined
+          : scaffoldProject(projectDir)
+        const flow: FlowRecord = {
+          id: newFlowID(),
+          slug,
+          state: "created",
+          spec,
+          orchestratorSessionID: context.sessionID,
+          projectID,
+          projectDir,
+          model,
+          fixRounds: 0,
+          reviewRounds: 0,
+          history: [{ at: Date.now(), state: "created", note: "the flow started" }],
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        }
+        flows.set(flow.id, flow)
+
+        const config = loadConfig(projectDir)
+        await ctx.storage.set(`flow/${flow.id}`, flow as any)
+
+        void runFlow(ctx, flow, config).then(async () => {
+          flow.updatedAt = Date.now()
+          flow.history.push({ at: Date.now(), state: flow.state, note: flow.result ?? flow.error ?? "done" })
+          await ctx.storage.set(`flow/${flow.id}`, flow as any)
+        })
+
+        return {
+          content: [
+            `The flow ${flow.id} started.`,
+            `Task: ${spec.title}`,
+            scaffolded
+              ? `The project had no flow configuration, so it was set up on the fly: ${scaffolded.created.join(", ")}.`
+              : "",
+            `The pipeline now works on it: worktree, implementer, tests, checks, reviewer, merge.`,
+            `You get a message when it reaches a milestone, when it needs a decision, and when it is done.`,
+          ]
+            .filter((line) => line.length > 0)
+            .join("\n"),
+        }
+      },
+    })
+
+    editor.add({
+      name: "flow_status",
+      description: "Show the state of the flows of this project.",
+      options: { codemode: false },
+      input: { type: "object", properties: { flowID: { type: "string" } }, additionalProperties: false },
+      execute: async (input: any) => {
+        const known = new Map(flows)
+        try {
+          const page = await ctx.storage.scan({ prefix: "flow/" })
+          for (const entry of page.entries ?? []) {
+            const value = entry.value as any
+            if (value?.id && !known.has(value.id)) known.set(value.id, value)
+          }
+        } catch {}
+        if (input?.flowID) {
+          const flow = known.get(input.flowID)
+          if (!flow) return { content: `The flow ${input.flowID} is unknown.` }
+          return { content: flowStatusText(flow) }
+        }
+        if (known.size === 0) return { content: "No flow ran yet." }
+        return { content: Array.from(known.values()).map(flowStatusText).join("\n\n") }
+      },
+    })
+
+    editor.add({
+      name: "flow_cancel",
+      description: "Cancel a running flow. The worktree and the branch stay, the sessions are stopped.",
+      options: { codemode: false },
+      input: {
+        type: "object",
+        properties: { flowID: { type: "string" } },
+        required: ["flowID"],
+        additionalProperties: false,
+      },
+      execute: async (input: any) => {
+        const flow = flows.get(String(input?.flowID))
+        if (!flow) return { content: `The flow ${input?.flowID} is unknown.` }
+        flow.state = "cancelled"
+        for (const sessionID of [flow.implementerSessionID, flow.reviewerSessionID]) {
+          if (!sessionID) continue
+          try {
+            await ctx.session.interrupt({ sessionID })
+          } catch {}
+          try {
+            await ctx.session.update({ sessionID, archived: true })
+          } catch {}
+        }
+        await ctx.storage.set(`flow/${flow.id}`, flow as any)
+        return { content: `The flow ${flow.id} is cancelled.` }
+      },
+    })
+
+    editor.add({
+      name: "flow_setup",
+      description:
+        "Set the machine up: the local domain, the DNS server, the folder of the projects, the certificate authority of the machine, the trust store of the machine and Docker. Without answers it asks the questions that are still open, with answers it does the work and reports what it did, what it skipped and what it could not do. A setup that runs twice changes nothing.",
+      options: { codemode: false },
+      input: {
+        type: "object",
+        properties: {
+          domain: {
+            type: "string",
+            description: "The local domain of the machine, for example local.test",
+          },
+          dnsIp: {
+            type: "string",
+            description: "The IP of the local DNS server that resolves the domain",
+          },
+          projectsRoot: {
+            type: "string",
+            description: "The folder that holds the projects of the machine, for example /home/you/projects",
+          },
+          httpsPort: {
+            type: "number",
+            description: "The port of the HTTPS proxy. 443 by default",
+          },
+          httpPort: {
+            type: "number",
+            description: "The port of the HTTP proxy. 80 by default",
+          },
+          proxyPassword: {
+            type: "string",
+            description: "The password of the proxy. Without it the proxy is open",
+          },
+          installTrustStore: {
+            type: "boolean",
+            description:
+              "Put the certificate of the machine into the trust store of the machine. It changes a file of the system",
+          },
+          installDocker: {
+            type: "boolean",
+            description: "Install Docker with the official installation of Docker",
+          },
+          startDocker: {
+            type: "boolean",
+            description: "Start the daemon of Docker and enable it",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input: unknown) => {
+        const values = inputRecord(input)
+        const answers = setupAnswersFromInput(values)
+        const hasAnswers = Object.keys(answers).length > 0
+        if (!hasAnswers && missingSetupQuestions(loadMachineConfig().setup).length > 0) {
+          return { content: setupQuestionsText() }
+        }
+        const report = await runMachineSetup(answers, {
+          consent: {
+            writeConfig: true,
+            installTrustStore: values.installTrustStore === true,
+            installDocker: values.installDocker === true,
+            startDocker: values.startDocker === true,
+          },
+        })
+        const lines = [formatSetupReport(report)]
+        const setup = loadMachineConfig().setup
+        if (setup.domain) {
+          lines.push(
+            `The previews of the machine are served under <project>.${setup.domain} and <project>.${devDomainOf(setup.domain, setup.devDomain)}.`,
+          )
+        }
+        return { content: lines.join("\n") }
+      },
+    })
+
+    editor.add({
+      name: "flow_preview",
+      description:
+        "The routes of the previews of the machine: show them, register the preview server of a project or remove a route. It reports the URL of every route.",
+      options: { codemode: false },
+      input: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "register", "remove"],
+            description: "What to do with the routes. Listing them by default",
+          },
+          project: {
+            type: "string",
+            description: "The name of the project, for example my-app",
+          },
+          kind: {
+            type: "string",
+            enum: ["production", "development"],
+            description: "The kind of the preview: the production build or the development server",
+          },
+          port: {
+            type: "number",
+            description: "The port of the preview server on the machine",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input: unknown) => {
+        const values = inputRecord(input)
+        const action = typeof values.action === "string" ? values.action : "list"
+        const path = routesPath(FLOW_STATE_DIR)
+        const registry = loadRoutes(path)
+
+        if (action === "register" || action === "remove") {
+          const project = typeof values.project === "string" ? values.project.trim().toLowerCase() : ""
+          if (!project) {
+            return { content: "The name of the project is needed to register a route." }
+          }
+          if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(project)) {
+            return {
+              content:
+                "The name of the project may only hold letters, digits and hyphens, and it may not start or end with a hyphen.",
+            }
+          }
+          const kind = values.kind === "development" ? "development" : "production"
+          if (action === "remove") {
+            if (!findRoute(registry, project, kind as RouteKind)) {
+              return { content: `The route ${project} (${kind}) is not registered.` }
+            }
+            const next = removeRoute(registry, project, kind as RouteKind)
+            saveRoutes(path, next)
+            return {
+              content: `The route ${project} (${kind}) was removed.\n\n${routesText(next.routes)}`,
+            }
+          }
+          const port = typeof values.port === "number" ? values.port : Number(values.port)
+          if (!Number.isInteger(port) || port < 1 || port > 65535) {
+            return { content: "The port of the preview server is needed, for example 3000." }
+          }
+          const next = upsertRoute(registry, {
+            project,
+            kind: kind as RouteKind,
+            port,
+            updatedAt: Date.now(),
+          })
+          saveRoutes(path, next)
+          const setup = loadMachineConfig().setup
+          const domain = setup.domain ?? "local.test"
+          const host = hostForRoute({ project, kind: kind as RouteKind, port, updatedAt: 0 }, domain, devDomainOf(domain, setup.devDomain))
+          return {
+            content: `The route ${host} is registered. The preview server of ${project} (${kind}) listens on port ${port}.\n\n${routesText(next.routes)}`,
+          }
+        }
+
+        const lines = [routesText(registry.routes)]
+        if (proxyStatus) {
+          lines.push(
+            `The proxy listens on ${proxyStatus.httpsPort ? `https port ${proxyStatus.httpsPort}` : "no https port"} and ${proxyStatus.httpPort ? `http port ${proxyStatus.httpPort}` : "no http port"}.`,
+          )
+          for (const error of proxyStatus.errors) lines.push(`The proxy has a problem: ${error}`)
+        } else {
+          lines.push("The proxy of the machine is not running.")
+        }
+        return { content: lines.join("\n") }
+      },
+    })
+  }
+}
+
 export default {
   id: "flow",
   async setup(ctx: Ctx) {
-    await ctx.tool.transform((editor: any) => {
-      editor.add({
-        name: "flow_init",
-        description:
-          "Set a project up for the flow: the configuration .opencode/flow.json, the project conventions, the design gate and the project instructions. It detects the stack and the commands of the project. Existing files are never overwritten. Call it before flow_start in a project that has no .opencode/flow.json yet.",
-        options: { codemode: false },
-        input: {
-          type: "object",
-          properties: {
-            force: {
-              type: "boolean",
-              description: "Overwrite the files that already exist. Off by default.",
-            },
-          },
-          additionalProperties: false,
-        },
-        execute: async (input: any, context: any) => {
-          const gate = setupGateMessage()
-          if (gate) return { content: gate }
-          const session = await ctx.session.get({ sessionID: context.sessionID })
-          const projectDir = session?.location?.directory ?? ctx.location?.directory
-          if (!projectDir) return { content: "The project of this session is unknown." }
-          const report = scaffoldProject(projectDir, { force: input?.force === true })
-          const lines = [`The project ${projectDir} is ready for the flow.`]
-          if (report.created.length > 0) lines.push(`Created: ${report.created.join(", ")}`)
-          if (report.skipped.length > 0) lines.push(`Kept as they are: ${report.skipped.join(", ")}`)
-          for (const note of report.notes) lines.push(`Note: ${note}`)
-          lines.push(`Test command: ${report.info.testCommand ?? "not found, the flow will ask"}`)
-          lines.push(`Checks: ${report.info.checks.map((check) => check.name).join(", ")}`)
-          return { content: lines.join("\n") }
-        },
-      })
-
-      editor.add({
-        name: "flow_start",
-        description:
-          "Start a task through the flow pipeline: it creates a git worktree, runs the implementer, the tests, the project checks and the reviewer, and merges the result when the reviewer approves. Call it only after the human approved the task spec.",
-        options: { codemode: false },
-        input: {
-          type: "object",
-          properties: {
-            title: { type: "string", description: "Short title of the task, used for the branch and the commit message" },
-            goal: { type: "string", description: "What must be true when the task is done" },
-            acceptanceCriteria: {
-              type: "array",
-              items: { type: "string" },
-              description: "Checkable statements, one per line",
-            },
-            constraints: { type: "array", items: { type: "string" } },
-            outOfScope: { type: "array", items: { type: "string" } },
-            testCommand: {
-              type: "string",
-              description: "Optional. Overrides the test command of the project",
-            },
-            limits: {
-              type: "object",
-              description:
-                "Optional. The limits of this task. They win over the limits of the configuration and apply to this task only.",
-              properties: {
-                maxFixRounds: {
-                  type: "number",
-                  description: "How often the implementer may fix a failing test or check",
-                },
-                maxReviewRounds: {
-                  type: "number",
-                  description: "How often the reviewer may send the change back",
-                },
-                stepTimeoutMs: {
-                  type: "number",
-                  description: "The milliseconds a step of the pipeline may take",
-                },
-              },
-              additionalProperties: false,
-            },
-            notes: { type: "string", description: "Optional. Additional context for the implementer" },
-          },
-          required: ["title", "goal", "acceptanceCriteria"],
-          additionalProperties: false,
-        },
-        execute: async (input: any, context: any) => {
-          const spec = specFromInput(input)
-          if (!spec.goal) return { content: "The task needs a goal." }
-          if (spec.acceptanceCriteria.length === 0) {
-            return { content: "The task needs at least one acceptance criterion." }
-          }
-
-          const gate = setupGateMessage()
-          if (gate) return { content: gate }
-
-          await ctx.permission.assert({
-            sessionID: context.sessionID,
-            agent: context.agent,
-            source: { type: "tool", messageID: context.messageID, id: context.id },
-            action: "flow.start",
-            resources: [spec.title],
-          })
-
-          const session = await ctx.session.get({ sessionID: context.sessionID })
-          const projectDir = session?.location?.directory ?? ctx.location?.directory
-          const projectID = session?.projectID ?? ctx.location?.project?.id
-          if (!projectDir || !projectID) {
-            return { content: "The project of this session is unknown, the flow cannot start." }
-          }
-
-          // The worker sessions inherit the model of the orchestrator session,
-          // so that they can answer even when the server has no default model.
-          let model = session?.model ?? undefined
-          if (!model) {
-            try {
-              model = (await ctx.model.default()) ?? undefined
-            } catch {}
-          }
-
-          const slug = slugify(spec.title)
-          // A project without a flow configuration is set up on the fly, so
-          // that a task can start in a new project without manual work.
-          const scaffolded = hasFlowConfig(projectDir)
-            ? undefined
-            : scaffoldProject(projectDir)
-          const flow: FlowRecord = {
-            id: newFlowID(),
-            slug,
-            state: "created",
-            spec,
-            orchestratorSessionID: context.sessionID,
-            projectID,
-            projectDir,
-            model,
-            fixRounds: 0,
-            reviewRounds: 0,
-            history: [{ at: Date.now(), state: "created", note: "the flow started" }],
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          }
-          flows.set(flow.id, flow)
-
-          const config = loadConfig(projectDir)
-          await ctx.storage.set(`flow/${flow.id}`, flow as any)
-
-          void runFlow(ctx, flow, config).then(async () => {
-            flow.updatedAt = Date.now()
-            flow.history.push({ at: Date.now(), state: flow.state, note: flow.result ?? flow.error ?? "done" })
-            await ctx.storage.set(`flow/${flow.id}`, flow as any)
-          })
-
-          return {
-            content: [
-              `The flow ${flow.id} started.`,
-              `Task: ${spec.title}`,
-              scaffolded
-                ? `The project had no flow configuration, so it was set up on the fly: ${scaffolded.created.join(", ")}.`
-                : "",
-              `The pipeline now works on it: worktree, implementer, tests, checks, reviewer, merge.`,
-              `You get a message when it reaches a milestone, when it needs a decision, and when it is done.`,
-            ]
-              .filter((line) => line.length > 0)
-              .join("\n"),
-          }
-        },
-      })
-
-      editor.add({
-        name: "flow_status",
-        description: "Show the state of the flows of this project.",
-        options: { codemode: false },
-        input: { type: "object", properties: { flowID: { type: "string" } }, additionalProperties: false },
-        execute: async (input: any) => {
-          const known = new Map(flows)
-          try {
-            const page = await ctx.storage.scan({ prefix: "flow/" })
-            for (const entry of page.entries ?? []) {
-              const value = entry.value as any
-              if (value?.id && !known.has(value.id)) known.set(value.id, value)
-            }
-          } catch {}
-          if (input?.flowID) {
-            const flow = known.get(input.flowID)
-            if (!flow) return { content: `The flow ${input.flowID} is unknown.` }
-            return { content: flowStatusText(flow) }
-          }
-          if (known.size === 0) return { content: "No flow ran yet." }
-          return { content: Array.from(known.values()).map(flowStatusText).join("\n\n") }
-        },
-      })
-
-      editor.add({
-        name: "flow_cancel",
-        description: "Cancel a running flow. The worktree and the branch stay, the sessions are stopped.",
-        options: { codemode: false },
-        input: {
-          type: "object",
-          properties: { flowID: { type: "string" } },
-          required: ["flowID"],
-          additionalProperties: false,
-        },
-        execute: async (input: any) => {
-          const flow = flows.get(String(input?.flowID))
-          if (!flow) return { content: `The flow ${input?.flowID} is unknown.` }
-          flow.state = "cancelled"
-          for (const sessionID of [flow.implementerSessionID, flow.reviewerSessionID]) {
-            if (!sessionID) continue
-            try {
-              await ctx.session.interrupt({ sessionID })
-            } catch {}
-            try {
-              await ctx.session.update({ sessionID, archived: true })
-            } catch {}
-          }
-          await ctx.storage.set(`flow/${flow.id}`, flow as any)
-          return { content: `The flow ${flow.id} is cancelled.` }
-        },
-      })
-
-      editor.add({
-        name: "flow_setup",
-        description:
-          "Set the machine up: the local domain, the DNS server, the folder of the projects, the certificate authority of the machine, the trust store of the machine and Docker. Without answers it asks the questions that are still open, with answers it does the work and reports what it did, what it skipped and what it could not do. A setup that runs twice changes nothing.",
-        options: { codemode: false },
-        input: {
-          type: "object",
-          properties: {
-            domain: {
-              type: "string",
-              description: "The local domain of the machine, for example local.test",
-            },
-            dnsIp: {
-              type: "string",
-              description: "The IP of the local DNS server that resolves the domain",
-            },
-            projectsRoot: {
-              type: "string",
-              description: "The folder that holds the projects of the machine, for example /home/you/projects",
-            },
-            httpsPort: {
-              type: "number",
-              description: "The port of the HTTPS proxy. 443 by default",
-            },
-            httpPort: {
-              type: "number",
-              description: "The port of the HTTP proxy. 80 by default",
-            },
-            proxyPassword: {
-              type: "string",
-              description: "The password of the proxy. Without it the proxy is open",
-            },
-            installTrustStore: {
-              type: "boolean",
-              description:
-                "Put the certificate of the machine into the trust store of the machine. It changes a file of the system",
-            },
-            installDocker: {
-              type: "boolean",
-              description: "Install Docker with the official installation of Docker",
-            },
-            startDocker: {
-              type: "boolean",
-              description: "Start the daemon of Docker and enable it",
-            },
-          },
-          additionalProperties: false,
-        },
-        execute: async (input: unknown) => {
-          const values = inputRecord(input)
-          const answers = setupAnswersFromInput(values)
-          const hasAnswers = Object.keys(answers).length > 0
-          if (!hasAnswers && missingSetupQuestions(loadMachineConfig().setup).length > 0) {
-            return { content: setupQuestionsText() }
-          }
-          const report = await runMachineSetup(answers, {
-            consent: {
-              writeConfig: true,
-              installTrustStore: values.installTrustStore === true,
-              installDocker: values.installDocker === true,
-              startDocker: values.startDocker === true,
-            },
-          })
-          const lines = [formatSetupReport(report)]
-          const setup = loadMachineConfig().setup
-          if (setup.domain) {
-            lines.push(
-              `The previews of the machine are served under <project>.${setup.domain} and <project>.${devDomainOf(setup.domain, setup.devDomain)}.`,
-            )
-          }
-          return { content: lines.join("\n") }
-        },
-      })
-
-      editor.add({
-        name: "flow_preview",
-        description:
-          "The routes of the previews of the machine: show them, register the preview server of a project or remove a route. It reports the URL of every route.",
-        options: { codemode: false },
-        input: {
-          type: "object",
-          properties: {
-            action: {
-              type: "string",
-              enum: ["list", "register", "remove"],
-              description: "What to do with the routes. Listing them by default",
-            },
-            project: {
-              type: "string",
-              description: "The name of the project, for example my-app",
-            },
-            kind: {
-              type: "string",
-              enum: ["production", "development"],
-              description: "The kind of the preview: the production build or the development server",
-            },
-            port: {
-              type: "number",
-              description: "The port of the preview server on the machine",
-            },
-          },
-          additionalProperties: false,
-        },
-        execute: async (input: unknown) => {
-          const values = inputRecord(input)
-          const action = typeof values.action === "string" ? values.action : "list"
-          const path = routesPath(FLOW_STATE_DIR)
-          const registry = loadRoutes(path)
-
-          if (action === "register" || action === "remove") {
-            const project = typeof values.project === "string" ? values.project.trim().toLowerCase() : ""
-            if (!project) {
-              return { content: "The name of the project is needed to register a route." }
-            }
-            if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(project)) {
-              return {
-                content:
-                  "The name of the project may only hold letters, digits and hyphens, and it may not start or end with a hyphen.",
-              }
-            }
-            const kind = values.kind === "development" ? "development" : "production"
-            if (action === "remove") {
-              if (!findRoute(registry, project, kind as RouteKind)) {
-                return { content: `The route ${project} (${kind}) is not registered.` }
-              }
-              const next = removeRoute(registry, project, kind as RouteKind)
-              saveRoutes(path, next)
-              return {
-                content: `The route ${project} (${kind}) was removed.\n\n${routesText(next.routes)}`,
-              }
-            }
-            const port = typeof values.port === "number" ? values.port : Number(values.port)
-            if (!Number.isInteger(port) || port < 1 || port > 65535) {
-              return { content: "The port of the preview server is needed, for example 3000." }
-            }
-            const next = upsertRoute(registry, {
-              project,
-              kind: kind as RouteKind,
-              port,
-              updatedAt: Date.now(),
-            })
-            saveRoutes(path, next)
-            const setup = loadMachineConfig().setup
-            const domain = setup.domain ?? "local.test"
-            const host = hostForRoute({ project, kind: kind as RouteKind, port, updatedAt: 0 }, domain, devDomainOf(domain, setup.devDomain))
-            return {
-              content: `The route ${host} is registered. The preview server of ${project} (${kind}) listens on port ${port}.\n\n${routesText(next.routes)}`,
-            }
-          }
-
-          const lines = [routesText(registry.routes)]
-          if (proxyStatus) {
-            lines.push(
-              `The proxy listens on ${proxyStatus.httpsPort ? `https port ${proxyStatus.httpsPort}` : "no https port"} and ${proxyStatus.httpPort ? `http port ${proxyStatus.httpPort}` : "no http port"}.`,
-            )
-            for (const error of proxyStatus.errors) lines.push(`The proxy has a problem: ${error}`)
-          } else {
-            lines.push("The proxy of the machine is not running.")
-          }
-          return { content: lines.join("\n") }
-        },
-      })
-    })
+    await ctx.tool.transform(addTools(ctx))
 
     // The proxy of the previews starts with the plugin, when the machine is
     // set up. It never blocks the start of the server.

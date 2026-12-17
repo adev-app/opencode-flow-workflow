@@ -1,0 +1,71 @@
+import { describe, expect, it } from "vitest"
+import { addTools } from "../index.ts"
+
+type Tool = {
+  name: string
+  description: string
+  input: { properties?: Record<string, unknown>; required?: string[] }
+}
+
+function toolsOfThePlugin(): Tool[] {
+  const tools: Tool[] = []
+  const editor = { add: (tool: Tool) => tools.push(tool) }
+  addTools({} as never)(editor)
+  return tools
+}
+
+describe("the tools of the plugin", () => {
+  it("registers the tools of the workflow and of the machine", () => {
+    const names = toolsOfThePlugin().map((tool) => tool.name)
+    expect(names).toEqual([
+      "flow_init",
+      "flow_start",
+      "flow_status",
+      "flow_cancel",
+      "flow_setup",
+      "flow_preview",
+    ])
+  })
+
+  it("describes every tool", () => {
+    for (const tool of toolsOfThePlugin()) {
+      expect(tool.description.length, tool.name).toBeGreaterThan(20)
+      expect(tool.input.properties, tool.name).toBeTruthy()
+    }
+  })
+
+  it("needs a title, a goal and the acceptance criteria for a task", () => {
+    const start = toolsOfThePlugin().find((tool) => tool.name === "flow_start")
+    expect(start?.input.required).toEqual(["title", "goal", "acceptanceCriteria"])
+    expect(Object.keys(start?.input.properties ?? {})).toContain("limits")
+  })
+
+  it("takes the limits of the task with the three keys", () => {
+    const start = toolsOfThePlugin().find((tool) => tool.name === "flow_start")
+    const limits = start?.input.properties?.limits as { properties: Record<string, unknown> }
+    expect(Object.keys(limits.properties)).toEqual(["maxFixRounds", "maxReviewRounds", "stepTimeoutMs"])
+  })
+
+  it("takes the answers of the setup", () => {
+    const setup = toolsOfThePlugin().find((tool) => tool.name === "flow_setup")
+    expect(Object.keys(setup?.input.properties ?? {})).toEqual([
+      "domain",
+      "dnsIp",
+      "projectsRoot",
+      "httpsPort",
+      "httpPort",
+      "proxyPassword",
+      "installTrustStore",
+      "installDocker",
+      "startDocker",
+    ])
+  })
+
+  it("takes the actions of the previews", () => {
+    const preview = toolsOfThePlugin().find((tool) => tool.name === "flow_preview")
+    const action = preview?.input.properties?.action as { enum: string[] }
+    expect(action.enum).toEqual(["list", "register", "remove"])
+    const kind = preview?.input.properties?.kind as { enum: string[] }
+    expect(kind.enum).toEqual(["production", "development"])
+  })
+})
