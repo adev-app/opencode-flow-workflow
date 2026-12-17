@@ -142,6 +142,28 @@ export function lockfileOf(projectDir: string): string | undefined {
 }
 
 /**
+ * The folders that hold the result of a build.
+ *
+ * A project with one of them has something to serve, even when it has no
+ * build script.
+ */
+export const WEB_APP_OUTPUT_FOLDERS = ["dist", "build", "out", "public"]
+
+/**
+ * Does the project have a web app?
+ *
+ * A project without a build script, without a start script and without an
+ * output folder has nothing to serve. It gets no preview: the plugin builds
+ * neither an image nor a container for it, and it says so in words.
+ */
+export function hasWebApp(projectDir: string, override?: PreviewConfig): boolean {
+  const scripts = scriptsOf(projectDir)
+  if (scripts.build || scripts.start) return true
+  if (override?.buildCommand || override?.startCommand) return true
+  return WEB_APP_OUTPUT_FOLDERS.some((folder) => existsSync(join(projectDir, folder)))
+}
+
+/**
  * The stack of the project.
  *
  * The frameworks are recognized by their configuration file and by their
@@ -614,6 +636,15 @@ export async function startPreview(options: {
   const runner = options.runner ?? runShell
   const stateDir = options.stateDir ?? FLOW_STATE_DIR
   const { project, kind } = options
+  // A project without a web app has nothing to serve. The plugin builds
+  // neither an image nor a container for it, and it says so in words.
+  if (!hasWebApp(options.projectDir, options.override)) {
+    return {
+      ok: false,
+      reason:
+        "This project has no web app: it has no build script, no start script and no output folder. It gets no preview.",
+    }
+  }
   const stack = stackWithOverride(detectStack(options.projectDir), options.override)
   const host = kind === "development" ? `${project}.${options.devDomain}` : `${project}.${options.domain}`
   const container = containerNameOf(project, kind)

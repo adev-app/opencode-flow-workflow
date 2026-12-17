@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import {
   containerNameOf,
@@ -40,6 +40,7 @@ function project(files: Record<string, string>): string {
   const directory = join(root, "my-app")
   mkdirSync(directory, { recursive: true })
   for (const [name, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(directory, name)), { recursive: true })
     writeFileSync(join(directory, name), content)
   }
   return directory
@@ -494,11 +495,59 @@ describe("the preview of a project", () => {
 })
 
 describe("the detection of the stack per build", () => {
+  it("gives no preview to a project without a web app", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    // A project with a test script but without a build script, without a
+    // start script and without an output folder.
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { test: "vitest run" } }),
+    })
+    const { runner, calls } = stubbedDocker()
+
+    const result = await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+    })
+
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain("no web app")
+    // The plugin builds neither an image nor a container for it.
+    expect(calls.filter((call) => call.startsWith("docker"))).toEqual([])
+  })
+
+  it("gives a preview to a project with a build script", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "vite build" } }),
+    })
+    const { runner, dockerfiles } = stubbedDocker()
+
+    await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(dockerfiles[0]).toContain("RUN npm run build")
+  })
+
   it("detects the stack when the image is built, from the folder that is built", async () => {
     const server = await startServer()
     const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
-    // The project starts empty: the implementer has not written any code.
-    const worktree = project({})
+    // The project starts as a static site: the implementer has not written
+    // any code yet.
+    const worktree = project({ "public/index.html": "<h1>hello</h1>" })
     const { runner, dockerfiles } = stubbedDocker()
 
     await startPreview({
@@ -536,7 +585,7 @@ describe("the detection of the stack per build", () => {
   it("builds the development preview from the worktree and the production preview from the checkout", async () => {
     const server = await startServer()
     const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
-    const checkout = project({})
+    const checkout = project({ "public/index.html": "<h1>hello</h1>" })
     const worktree = project({
       "package.json": JSON.stringify({ scripts: { start: "node server.js" } }),
     })
