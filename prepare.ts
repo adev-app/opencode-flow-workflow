@@ -667,7 +667,7 @@ export function formatPrepareReport(report: PrepareReport): string {
 
   lines.push("")
   lines.push("The changes:")
-  lines.push(`  ${describeChanges(report.changes)}`)
+  for (const line of describeChanges(report.changes).split("\n")) lines.push(`  ${line}`)
   if (report.kept.length > 0) {
     lines.push("")
     lines.push("The values that stay as they are:")
