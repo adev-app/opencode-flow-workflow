@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url"
 import { FLOW_STATE_DIR, loadMachineSetup } from "./config.ts"
 import { ensureCertificateAuthority } from "./ca.ts"
 import { findRoute, hostForRoute, loadRoutes, matchHost, routesPath } from "./routes.ts"
-import { CA_DIR, devDomainOf } from "./setup.ts"
+import { CA_DIR, devDomainOf, missingSetupQuestions } from "./setup.ts"
 import type { CommandRunner } from "./runner.ts"
 import type { PreviewRoute, ProxyStatus } from "./types.ts"
 
@@ -791,12 +791,15 @@ export async function ensureMachineProxy(options: {
 } = {}): Promise<MachineProxy> {
   const stateDir = options.stateDir ?? FLOW_STATE_DIR
   const setup = loadMachineSetup(options.configPath)
-  if (!setup.domain) {
+  const missing = missingSetupQuestions(setup)
+  if (missing.length > 0) {
     return {
       status: { running: false, fallback: false, errors: [], notes: [] },
       stateDir,
       external: false,
-      reason: "The machine has no local domain yet. The proxy starts when the setup of the machine is complete.",
+      reason: `The setup of the machine is not complete yet: ${missing
+        .map((question) => question.question)
+        .join(", ")}. The proxy of the machine starts when the setup is complete.`,
     }
   }
 

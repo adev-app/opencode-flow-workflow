@@ -289,7 +289,19 @@ describe("the lifecycle of the proxy of the machine", () => {
     const httpPort = await freePort()
     writeFileSync(
       configPath,
-      JSON.stringify({ setup: { domain: "local.test", httpPort, httpsPort: 0 } }, null, 2),
+      JSON.stringify(
+        {
+          setup: {
+            domain: "local.test",
+            dnsIp: "127.0.0.1",
+            projectsRoot: directory,
+            httpPort,
+            httpsPort: 0,
+          },
+        },
+        null,
+        2,
+      ),
     )
 
     const first = await ensureMachineProxy({ stateDir, configPath })
@@ -326,6 +338,7 @@ describe("the lifecycle of the proxy of the machine", () => {
       configPath,
     })
     expect(proxy.status.running).toBe(false)
+    expect(proxy.reason).toContain("not complete")
     expect(proxy.reason).toContain("local domain")
     expect(proxy.handle).toBeUndefined()
   })
@@ -334,7 +347,20 @@ describe("the lifecycle of the proxy of the machine", () => {
     const directory = mkdtempSync(join(tmpdir(), "flow-lifecycle-"))
     const stateDir = join(directory, "state")
     const configPath = join(directory, "flow.json")
-    writeFileSync(configPath, JSON.stringify({ setup: { domain: "local.test" } }, null, 2))
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          setup: {
+            domain: "local.test",
+            dnsIp: "127.0.0.1",
+            projectsRoot: directory,
+          },
+        },
+        null,
+        2,
+      ),
+    )
     mkdirSync(stateDir, { recursive: true })
     writeFileSync(
       join(stateDir, "proxy.json"),
