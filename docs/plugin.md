@@ -21,12 +21,14 @@ bash install.sh --wizard            # also set the machine up, with questions
 ```text
 1  worktree        git worktree on the branch flow/<slug>
 2  implementer     a fresh session in the worktree, fresh context
-3  test            the test command of the project
-4  fix loop        a failure goes back to the same implementer session
-5  checks          the checks of .opencode/flow.json, blocking
-6  reviewer        a fresh session, the spec, the report, the results
-7  fix loop        a finding goes back to the same implementer session
-8  merge           into the base branch, then the worktree is removed
+3  preview         the worktree is built in a container and served
+4  test            the test command of the project, against the preview
+5  fix loop        a failure goes back to the same implementer session
+6  checks          the checks of .opencode/flow.json, blocking
+7  reviewer        a fresh session, the spec, the report, the results
+8  fix loop        a finding goes back to the same implementer session
+9  merge           into the base branch, then the worktree is removed
+10 production      the base checkout is built and served
 ```
 
 Every round keeps the context of its session. A new task gets new sessions.
@@ -60,10 +62,15 @@ only. A small task does not have to wait for the rounds of a big one.
 
 | File | Content |
 | --- | --- |
-| `.opencode/flow.json` | The test command and the checks, built from the scripts of the project |
+| `.opencode/flow.json` | The test command and the checks, built from the scripts of the project. It holds the stack of the preview |
 | `.opencode/skills/project-conventions/SKILL.md` | What is specific to this project |
 | `scripts/check-design.mjs` | The design gate: tokens, palette, radius, `data-slot`, missing components, duplicates |
 | `AGENTS.md` | The instructions of the project, built from the stack and the commands. Only when the project has none |
+
+The conventions and the `AGENTS.md` name the variables of the preview
+(`FLOW_DEV_URL`, `FLOW_DEV_HOST`, `FLOW_PROXY_CA`, `NODE_EXTRA_CA_CERTS`,
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE`) and say that the e2e tests of the project
+run against `FLOW_DEV_URL`.
 
 ## The markers
 
@@ -103,6 +110,14 @@ the defaults of the code.
   "models": { "implementer": null, "reviewer": null },
   "sessions": { "archiveOnFinish": true },
   "progressUpdates": "milestones",
+  "preview": {
+    "stack": "next",
+    "buildCommand": "npm run build",
+    "startCommand": "npm run start",
+    "port": 3000,
+    "readyPath": "/",
+    "timeoutMs": 300000
+  },
   "setup": {
     "domain": "local.test",
     "devDomain": "dev.local.test",
@@ -133,6 +148,9 @@ the defaults of the code.
   so a check can look at the diff of the task.
 - A check whose command does not exist in the project fails the flow with a
   clear message instead of a pointless fix round.
+- `preview` holds the settings of the preview runtime of the project. Every
+  key is optional; the keys that are not there are detected from the
+  project. See "The preview runtime" below.
 - `setup` holds the settings of the machine. They belong to the machine file,
   never to the file of a project. The keys are described below.
 
@@ -157,6 +175,36 @@ An answer that is not accepted is asked again with the reason.
 The wizard never changes a setting of the machine without a confirmation, and
 it writes a backup of the file it changes (`flow.json.backup`).
 
+### The folder of the projects
+
+The wizard proposes `/srv/projects`, the folder of a machine that holds the
+projects of several people, when that folder can be created. When it cannot
+be created, it proposes `~/projects`. The proposal is a default: the answer
+of the human wins.
+
+### The local DNS
+
+The wizard asks the DNS server of the machine whether the domain and a host
+under it resolve to the IP of the machine. When they do not, the report names
+the entry that is missing:
+
+```text
+The DNS server 10.10.10.11 does not point the previews at this machine:
+srv-01.intra does not resolve at all. Add a wildcard entry *.srv-01.intra
+that points to 10.10.10.20 in the local DNS, so that <project>.srv-01.intra
+and <project>.dev.srv-01.intra reach the proxy of the machine.
+```
+
+The check is a warning, not a failure: the setup of the machine is done, and
+the previews are only reachable by their hostname once the entry is there.
+
+### An answer that changes
+
+A key that the human has already set is never overwritten silently. When the
+answer of the human is different from the answer that is there, the key is
+written and the report says that it changed. A key that the human does not
+touch stays as it is.
+
 ### The keys of the machine
 
 | Key | What it is | Default |
@@ -176,8 +224,8 @@ it writes a backup of the file it changes (`flow.json.backup`).
 
 - The answers are merged into `~/.config/opencode/flow.json` under `setup`,
   field by field.
-- A key that the human has already set is never overwritten. The wizard says
-  that it kept it.
+- A key that the human has already set is never overwritten, unless the
+  human asks for it explicitly. The wizard says that it kept it.
 - A key that the plugin does not know stays untouched, and the file stays
   valid JSON.
 - A setup that runs a second time with the same answers rewrites nothing:
@@ -254,6 +302,104 @@ Docker is detected, it is never installed behind the back of the human.
 - **The network of the previews.** The wizard creates the Docker network
   `flow-preview` when it is missing.
 
+## The preview runtime
+
+The plugin builds a project in a container and serves the build. The image
+comes from the project: its own Dockerfile when it has one, a generated one
+from the detected stack when it has none.
+
+```text
+docker build --tag flow-preview/my-app-production:1730000000000 --file <Dockerfile> <folder>
+docker create --name flow-preview-my-app-production --publish 127.0.0.1:20345:3000 \
+  --env PORT=3000 --env HOST=0.0.0.0 flow-preview/my-app-production:1730000000000
+docker start flow-preview-my-app-production
+```
+
+- The dependencies are installed with the lockfile of the project:
+  `npm ci` for npm, `pnpm install --frozen-lockfile` for pnpm, the same for
+  yarn and bun.
+- The build runs inside the image, with the command of the stack.
+- The server of the container listens on the port of the stack. The proxy
+  forwards the hostname of the project to a port of the machine, and the
+  ports of the previews never belong to the proxy (80, 443, 8080, 8443).
+- The production previews and the development previews live in two ranges of
+  ports of their own, so that two previews of the same project never share
+  one.
+- A preview is registered only when it is ready: the plugin waits until the
+  readiness path answers and only then writes the route. A preview that does
+  not become ready is reported with the output of its container, and it never
+  blocks the flow.
+
+### The stacks
+
+| Stack | How it is recognized | The build | The server |
+| --- | --- | --- | --- |
+| Next.js | `next.config.*` or the dependency `next` | `next build` | `next start` on port 3000 |
+| Vite | `vite.config.*` or the dependency `vite` | `vite build` | `vite preview` on port 4173 |
+| Nuxt | `nuxt.config.*` or the dependency `nuxt` | `nuxt build` | `.output/server/index.mjs` on port 3000 |
+| Astro | `astro.config.*` or the dependency `astro` | `astro build` | the static server on port 4321 |
+| A static build | a build script and no framework | the build script | the static server on port 8080 |
+| A Node server | a start script | the build script, when there is one | the start script on port 3000 |
+
+The static server is a small program without a dependency, in
+`templates/preview/serve.mjs`. It serves the folder of the build and gives
+the index file to a path that is not a file, so that an application with
+routes of its own works the way it works in a browser.
+
+### The keys of the preview
+
+They live in the `preview` section of `.opencode/flow.json` of the project.
+Every key is optional, and the project wins over the detection.
+
+| Key | What it is | Default |
+| --- | --- | --- |
+| `stack` | The stack of the project | detected |
+| `buildCommand` | The command that builds the project inside the container | detected |
+| `startCommand` | The command that starts the server inside the container | detected |
+| `port` | The port the server of the container listens on | detected |
+| `readyPath` | The path that has to answer before the preview is registered | `/` |
+| `timeoutMs` | The milliseconds the preview may take to become ready | 300000 |
+
+### The two hostnames
+
+| Host | What it serves | When it lives |
+| --- | --- | --- |
+| `<project>.dev.<domain>` | the build of the worktree of the task | until the flow ends |
+| `<project>.<domain>` | the build of the base checkout | until the next flow of the project |
+
+Both are builds. The difference between them is the code behind them.
+
+The development preview and its container are removed when the flow ends.
+The production preview stays, and the next flow of the project replaces it:
+the old container is removed and the new one takes its place.
+
+### The environment of the tests
+
+The test command of the project and the checks of `.opencode/flow.json` run
+with the same environment:
+
+| Variable | What it is |
+| --- | --- |
+| `FLOW_DEV_URL` | the URL of the development preview |
+| `FLOW_DEV_HOST` | the hostname of the development preview |
+| `FLOW_PROXY_CA` | the path of the certificate of the machine |
+| `NODE_EXTRA_CA_CERTS` | the path of the certificate of the machine |
+| `SSL_CERT_FILE` | the path of the certificate of the machine |
+| `CURL_CA_BUNDLE` | the path of the certificate of the machine |
+
+The e2e, unit, integration and system tests of the project run against the
+preview of the worktree, with the code of the implementer: the preview is
+built again after every round. The certificate of the machine is in the
+environment three times, so that Node, OpenSSL and curl trust the preview
+without a warning.
+
+The implementer and the reviewer get the URL of the preview in their prompt,
+so that the reviewer can look at the change in the browser.
+
+After the merge, the pipeline builds the project of the base checkout,
+starts the production preview and reports its URL. A failure of the
+production preview is reported, but it never blocks the merge.
+
 ## The proxy
 
 The proxy runs inside the server of OpenCode. It starts with the plugin,
@@ -276,6 +422,28 @@ port of the machine.
   compression. The proxy adds `X-Forwarded-For`, `X-Forwarded-Proto` and
   `X-Forwarded-Host`.
 - TLS uses the leaf certificate of the certificate authority of the machine.
+
+### The lifecycle of the proxy
+
+The machine has one proxy, and it holds the ports of the machine.
+
+- The setup of the plugin returns a cleanup. The API of OpenCode calls it
+  when the plugin is unloaded, and it closes the proxy. A reload never
+  leaves a second proxy behind.
+- The registry of the proxy lives on the global object of the process. A
+  copy of the plugin that is loaded again closes the proxy of the copy
+  before it, even when the module is evaluated again.
+- The state of the proxy is written in `proxy.json`, in the state directory
+  of the machine. A proxy of another process is adopted instead of a second
+  one being started on the same ports.
+- The proxy starts as soon as the setup of the machine is complete: after a
+  `flow_setup` and after the wizard, without a reload of the plugin. The
+  wizard starts it in a process of its own, because the wizard is a program
+  of its own.
+- While the setup of the machine is incomplete, the proxy does not start and
+  the reason is reported.
+- The tool `flow_preview` reports the proxy that really runs, with the ports
+  it really uses and the reason when a port could not be bound.
 
 ### The auth
 

@@ -1,14 +1,16 @@
-import { timingSafeEqual } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { randomUUID, timingSafeEqual } from "node:crypto"
+import { spawn } from "node:child_process"
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { createServer as createHttpServer, request as httpRequest } from "node:http"
 import { createServer as createHttpsServer } from "node:https"
 import type { IncomingMessage, Server, ServerResponse } from "node:http"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import type { Duplex } from "node:stream"
-import { FLOW_STATE_DIR, loadMachineConfig } from "./config.ts"
+import { fileURLToPath } from "node:url"
+import { FLOW_STATE_DIR, loadMachineSetup } from "./config.ts"
 import { ensureCertificateAuthority } from "./ca.ts"
 import { findRoute, hostForRoute, loadRoutes, matchHost, routesPath } from "./routes.ts"
-import { CA_DIR, devDomainOf } from "./setup.ts"
+import { CA_DIR, devDomainOf, missingSetupQuestions } from "./setup.ts"
 import type { CommandRunner } from "./runner.ts"
 import type { PreviewRoute, ProxyStatus } from "./types.ts"
 
@@ -556,8 +558,8 @@ async function closeServers(servers: ProxyServer[], sockets: Set<Duplex>): Promi
 }
 
 /** The password of the proxy: the setting of the machine, or the environment. */
-export function proxyPassword(): string | undefined {
-  const setup = loadMachineConfig().setup
+export function proxyPassword(configPath?: string): string | undefined {
+  const setup = loadMachineSetup(configPath)
   const fromConfig = setup.proxyPassword?.trim()
   if (fromConfig) return fromConfig
   const fromEnv = process.env.FLOW_PROXY_PASSWORD?.trim()
@@ -573,9 +575,10 @@ export function proxyPassword(): string | undefined {
  */
 export async function startMachineProxy(options: {
   stateDir?: string
+  configPath?: string
   runner?: CommandRunner
 } = {}): Promise<{ handle?: ProxyHandle; reason?: string; status?: ProxyStatus }> {
-  const setup = loadMachineConfig().setup
+  const setup = loadMachineSetup(options.configPath)
   const domain = setup.domain
   if (!domain) {
     return { reason: "The machine has no local domain yet." }
@@ -601,11 +604,345 @@ export async function startMachineProxy(options: {
     httpsPort: setup.httpsPort ?? 443,
     fallbackHttpPort: setup.fallbackHttpPort ?? 8080,
     fallbackHttpsPort: setup.fallbackHttpsPort ?? 8443,
-    password: proxyPassword(),
+    password: proxyPassword(options.configPath),
     routesPath: routesPath(stateDir),
     caCertPath: join(stateDir, CA_DIR, "ca.crt"),
     leafCertPath: join(stateDir, CA_DIR, "leaf.crt"),
     leafKeyPath: join(stateDir, CA_DIR, "leaf.key"),
   })
   return { handle, status: handle.status }
+}
+
+// ------------------------------------------------------------- the lifecycle
+
+/** The file that names the proxy that runs on the machine. */
+export const PROXY_STATE_FILE = "proxy.json"
+
+/** What the machine knows about the proxy that runs. */
+export type ProxyState = {
+  /** The process that holds the ports of the proxy. */
+  pid: number
+  /** The token of the run. It tells two runs of the proxy apart. */
+  token: string
+  httpPort?: number
+  httpsPort?: number
+  fallback: boolean
+  errors: string[]
+  notes: string[]
+  startedAt: number
+}
+
+/** The proxy of this process, shared by every copy of the plugin. */
+type ProxyRegistry = {
+  handle?: ProxyHandle
+  token?: string
+  stateDir?: string
+}
+
+type ProxyGlobal = typeof globalThis & { __flowProxy?: ProxyRegistry }
+
+/**
+ * The registry of the proxy, on the global object.
+ *
+ * A reload of the plugin evaluates the module again, but the process stays
+ * the same. The registry on the global object is what lets the new copy of
+ * the plugin close the proxy of the old one instead of leaking its ports.
+ */
+function registry(): ProxyRegistry {
+  const store = globalThis as ProxyGlobal
+  if (!store.__flowProxy) store.__flowProxy = {}
+  return store.__flowProxy
+}
+
+/** The file that names the proxy that runs. */
+export function proxyStatePath(stateDir: string): string {
+  return join(stateDir, PROXY_STATE_FILE)
+}
+
+/** The state of the proxy of the machine, when the file is there. */
+export function readProxyState(stateDir: string): ProxyState | undefined {
+  try {
+    const path = proxyStatePath(stateDir)
+    if (!existsSync(path)) return undefined
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"))
+    if (typeof parsed !== "object" || parsed === null) return undefined
+    const value = parsed as Record<string, unknown>
+    if (typeof value.pid !== "number" || !Number.isInteger(value.pid)) return undefined
+    const port = (entry: unknown): number | undefined =>
+      typeof entry === "number" && Number.isInteger(entry) ? entry : undefined
+    const texts = (entry: unknown): string[] =>
+      Array.isArray(entry) ? entry.filter((item): item is string => typeof item === "string") : []
+    return {
+      pid: value.pid,
+      token: typeof value.token === "string" ? value.token : "",
+      ...(port(value.httpPort) !== undefined ? { httpPort: port(value.httpPort) } : {}),
+      ...(port(value.httpsPort) !== undefined ? { httpsPort: port(value.httpsPort) } : {}),
+      fallback: value.fallback === true,
+      errors: texts(value.errors),
+      notes: texts(value.notes),
+      startedAt: typeof value.startedAt === "number" ? value.startedAt : 0,
+    }
+  } catch {
+    // A broken file must not take the proxy down: it is read as if there was
+    // no proxy at all.
+    return undefined
+  }
+}
+
+/** Write the state of the proxy, in one step, so that a reader never sees half of it. */
+export function writeProxyState(stateDir: string, state: ProxyState): void {
+  mkdirSync(stateDir, { recursive: true })
+  const path = proxyStatePath(stateDir)
+  const temporary = `${path}.tmp-${process.pid}`
+  writeFileSync(temporary, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 })
+  renameSync(temporary, path)
+}
+
+/**
+ * Forget the proxy of the machine.
+ *
+ * The token tells two runs apart: the file of a run that has been replaced
+ * stays untouched, so that a late cleanup never removes a proxy that runs.
+ */
+export function clearProxyState(stateDir: string, token?: string): void {
+  const path = proxyStatePath(stateDir)
+  if (!existsSync(path)) return
+  if (token !== undefined) {
+    const state = readProxyState(stateDir)
+    if (state && state.token !== token) return
+  }
+  try {
+    unlinkSync(path)
+  } catch {
+    // The file is gone or was never there. Nothing else is to do.
+  }
+}
+
+/** Does the process still exist? */
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM means that the process is there, but that it belongs to another
+    // user. That is still a running proxy.
+    const code =
+      typeof error === "object" && error !== null && "code" in error ? String(error.code) : ""
+    return code === "EPERM"
+  }
+}
+
+/** The status of the proxy, as the state of the machine describes it. */
+export function statusFromState(state: ProxyState): ProxyStatus {
+  return {
+    running: true,
+    ...(state.httpPort !== undefined ? { httpPort: state.httpPort } : {}),
+    ...(state.httpsPort !== undefined ? { httpsPort: state.httpsPort } : {}),
+    fallback: state.fallback,
+    errors: [...state.errors],
+    notes: [...state.notes],
+    pid: state.pid,
+  }
+}
+
+/** The proxy of the machine, as it really runs right now. */
+export type MachineProxy = {
+  status: ProxyStatus
+  /** The handle of the proxy, when this process started it. */
+  handle?: ProxyHandle
+  /** The token of the run, when this process started it. */
+  token?: string
+  /** The state directory of the machine, where the file of the proxy is. */
+  stateDir: string
+  /** True when another process holds the ports of the proxy. */
+  external: boolean
+  /** The reason the proxy does not run, when it does not run. */
+  reason?: string
+}
+
+/**
+ * The status of the proxy that really runs.
+ *
+ * It is the proxy of this process when there is one, and the proxy of
+ * another process when the machine started it on its own.
+ */
+export function machineProxyStatus(options: { stateDir?: string } = {}): ProxyStatus | undefined {
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const current = registry()
+  if (current.handle) return { ...current.handle.status, pid: process.pid }
+  const state = readProxyState(stateDir)
+  if (!state || !isProcessAlive(state.pid)) return undefined
+  return statusFromState(state)
+}
+
+/**
+ * The proxy of the machine, with one instance at a time.
+ *
+ * A reload of the plugin closes the proxy of the previous copy before it
+ * starts its own, so that the ports of the machine are never held twice.
+ * When another process holds the ports already, the proxy of that process is
+ * adopted instead of a second one being started.
+ */
+export async function ensureMachineProxy(options: {
+  stateDir?: string
+  configPath?: string
+  runner?: CommandRunner
+} = {}): Promise<MachineProxy> {
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const setup = loadMachineSetup(options.configPath)
+  const missing = missingSetupQuestions(setup)
+  if (missing.length > 0) {
+    return {
+      status: { running: false, fallback: false, errors: [], notes: [] },
+      stateDir,
+      external: false,
+      reason: `The setup of the machine is not complete yet: ${missing
+        .map((question) => question.question)
+        .join(", ")}. The proxy of the machine starts when the setup is complete.`,
+    }
+  }
+
+  // The proxy of a previous copy of the plugin goes first. Its ports are
+  // released before the new proxy takes them.
+  const current = registry()
+  if (current.handle) {
+    await current.handle.close()
+    current.handle = undefined
+    current.token = undefined
+  }
+
+  const state = readProxyState(stateDir)
+  if (state) {
+    if (state.pid === process.pid) {
+      // The state of this process is left over from a copy of the plugin
+      // that is gone. It is not a proxy any more.
+      clearProxyState(stateDir, state.token)
+    } else if (isProcessAlive(state.pid)) {
+      // Another process holds the ports of the proxy. It is adopted, so that
+      // a second proxy never takes the same ports.
+      return { status: statusFromState(state), stateDir, external: true }
+    } else {
+      clearProxyState(stateDir, state.token)
+    }
+  }
+
+  const started = await startMachineProxy({
+    stateDir,
+    ...(options.configPath ? { configPath: options.configPath } : {}),
+    ...(options.runner ? { runner: options.runner } : {}),
+  })
+  if (!started.handle) {
+    return {
+      status: started.status ?? { running: false, fallback: false, errors: [], notes: [] },
+      stateDir,
+      external: false,
+      ...(started.reason ? { reason: started.reason } : {}),
+    }
+  }
+
+  const token = randomUUID()
+  const handle = started.handle
+  writeProxyState(stateDir, {
+    pid: process.pid,
+    token,
+    ...(handle.status.httpPort !== undefined ? { httpPort: handle.status.httpPort } : {}),
+    ...(handle.status.httpsPort !== undefined ? { httpsPort: handle.status.httpsPort } : {}),
+    fallback: handle.status.fallback,
+    errors: [...handle.status.errors],
+    notes: [...handle.status.notes],
+    startedAt: Date.now(),
+  })
+  registry().handle = handle
+  registry().token = token
+  registry().stateDir = stateDir
+  return {
+    status: { ...handle.status, pid: process.pid },
+    handle,
+    token,
+    stateDir,
+    external: false,
+  }
+}
+
+/**
+ * Close the proxy of the machine.
+ *
+ * The proxy of another process is left alone: it belongs to the machine, and
+ * the plugin did not start it.
+ */
+export async function closeMachineProxy(
+  proxy: MachineProxy | undefined,
+  options: { stateDir?: string } = {},
+): Promise<void> {
+  if (!proxy) return
+  const stateDir = options.stateDir ?? proxy.stateDir ?? FLOW_STATE_DIR
+  if (proxy.handle) {
+    await proxy.handle.close()
+    clearProxyState(stateDir, proxy.token)
+    const current = registry()
+    if (current.token === proxy.token) {
+      current.handle = undefined
+      current.token = undefined
+    }
+    return
+  }
+  if (!proxy.external) clearProxyState(stateDir)
+}
+
+/**
+ * Start the proxy of the machine in a process of its own.
+ *
+ * The wizard uses it. The wizard is a program of its own, and the proxy it
+ * starts has to outlive it, so the proxy runs in a process that stays alive
+ * until the machine stops. The plugin of the server adopts that proxy
+ * instead of starting a second one.
+ */
+export async function startDetachedMachineProxy(options: {
+  stateDir?: string
+  configPath?: string
+  /** The script that starts the proxy. */
+  script?: string
+  /** The milliseconds the proxy may take to come up. */
+  timeoutMs?: number
+} = {}): Promise<{ started: boolean; detail: string }> {
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const script = options.script ?? join(dirname(fileURLToPath(import.meta.url)), "proxy-daemon.ts")
+  if (!existsSync(script)) {
+    return { started: false, detail: `The script of the proxy is not there: ${script}` }
+  }
+  const args = [...process.execArgv, script, "--state", stateDir]
+  if (options.configPath) args.push("--config", options.configPath)
+  try {
+    const child = spawn(process.execPath, args, { detached: true, stdio: "ignore" })
+    child.unref()
+  } catch (error) {
+    return {
+      started: false,
+      detail: `The proxy of the machine could not be started: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const deadline = Date.now() + (options.timeoutMs ?? 15_000)
+  while (Date.now() < deadline) {
+    const state = readProxyState(stateDir)
+    if (state && isProcessAlive(state.pid)) {
+      return {
+        started: true,
+        detail: `The proxy of the machine runs in the process ${state.pid} and listens on ${describePorts(state)}.`,
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  return {
+    started: false,
+    detail: "The proxy of the machine did not start. It starts with the server of OpenCode.",
+  }
+}
+
+/** The ports the proxy holds, in words. */
+function describePorts(state: ProxyState): string {
+  const parts: string[] = []
+  if (state.httpsPort) parts.push(`https port ${state.httpsPort}`)
+  if (state.httpPort) parts.push(`http port ${state.httpPort}`)
+  return parts.length > 0 ? parts.join(" and ") : "no port"
 }

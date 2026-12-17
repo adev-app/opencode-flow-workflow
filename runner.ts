@@ -16,6 +16,11 @@ export type CommandRunner = (
   options?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> },
 ) => Promise<CommandResult>
 
+/** A value inside a shell command. */
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
 /** The runner that runs the commands for real. */
 export const runShell: CommandRunner = async (command, options) =>
   runCommand({

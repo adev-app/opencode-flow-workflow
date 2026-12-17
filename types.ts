@@ -60,6 +60,27 @@ export type FlowLimits = {
   stepTimeoutMs: number
 }
 
+/**
+ * The settings of the preview runtime of a project.
+ *
+ * They override what the plugin detects in the project, so that a project
+ * with an unusual build says how it is built instead of being guessed.
+ */
+export type PreviewConfig = {
+  /** The stack of the project: `next`, `vite`, `nuxt`, `astro`, `static` or `node`. */
+  stack?: string
+  /** The command that builds the project inside the container. */
+  buildCommand?: string
+  /** The command that starts the server inside the container. */
+  startCommand?: string
+  /** The port the server of the container listens on. */
+  port?: number
+  /** The path that has to answer before the preview is registered. */
+  readyPath?: string
+  /** The milliseconds the preview may take to become ready. */
+  timeoutMs?: number
+}
+
 export type FlowConfig = {
   test: { command?: string; timeoutMs: number; env: Record<string, string> }
   checks: CheckConfig[]
@@ -74,6 +95,8 @@ export type FlowConfig = {
   models: { implementer?: string; reviewer?: string }
   sessions: { archiveOnFinish: boolean }
   progressUpdates: "milestones" | "off"
+  /** The settings of the preview runtime of the project. */
+  preview: PreviewConfig
   /** The settings of the machine. They come from the configuration of the machine. */
   setup: SetupConfig
 }
@@ -108,6 +131,10 @@ export type FlowRecord = {
   fixRounds: number
   reviewRounds: number
   testCommand?: string
+  /** The URL of the development preview of the worktree, when it is there. */
+  previewUrl?: string
+  /** The URL of the production preview of the project, when it is there. */
+  productionUrl?: string
   history: { at: number; state: FlowState; note: string }[]
   createdAt: number
   updatedAt: number
@@ -133,6 +160,19 @@ export type CheckOutcome = {
 /** The kind of a preview: the production build or the development server. */
 export type RouteKind = "production" | "development"
 
+/**
+ * The preview of a project, as the workers see it.
+ *
+ * The URL is the one the proxy of the machine serves, and the host is the
+ * name a test uses when it builds a URL of its own.
+ */
+export type PreviewInfo = {
+  /** The URL of the preview. */
+  url: string
+  /** The hostname of the preview. */
+  host: string
+}
+
 /** One preview server of one project, reachable under its own hostname. */
 export type PreviewRoute = {
   project: string
@@ -157,6 +197,8 @@ export type SetupReport = {
   done: SetupOutcome[]
   skipped: SetupOutcome[]
   failed: SetupOutcome[]
+  /** What the human should look at, without making the setup a failure. */
+  warnings: SetupOutcome[]
   questions: SetupQuestion[]
   setup: SetupConfig
 }
@@ -179,4 +221,6 @@ export type ProxyStatus = {
   fallback: boolean
   errors: string[]
   notes: string[]
+  /** The process that holds the ports of the proxy. */
+  pid?: number
 }

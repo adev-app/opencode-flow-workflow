@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import type { FlowConfig } from "./types.ts"
+import type { FlowConfig, SetupConfig } from "./types.ts"
 
 export const GLOBAL_CONFIG_DIR = join(homedir(), ".config", "opencode")
 
@@ -29,6 +29,7 @@ export function defaultConfig(): FlowConfig {
     models: {},
     sessions: { archiveOnFinish: true },
     progressUpdates: "milestones",
+    preview: {},
     setup: {},
   }
 }
@@ -79,6 +80,7 @@ export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
     models: { ...base.models, ...asRecord(over.models) } as FlowConfig["models"],
     sessions: { ...base.sessions, ...asRecord(over.sessions) } as FlowConfig["sessions"],
     progressUpdates: (over.progressUpdates as FlowConfig["progressUpdates"]) ?? base.progressUpdates,
+    preview: { ...base.preview, ...asRecord(over.preview) } as FlowConfig["preview"],
     setup: { ...base.setup, ...asRecord(over.setup) } as FlowConfig["setup"],
   }
   return out
@@ -103,15 +105,31 @@ export function loadMachineConfig(): FlowConfig {
   return mergeConfig(defaultConfig(), readJsonFile(GLOBAL_CONFIG_PATH))
 }
 
+/**
+ * The settings of the machine alone, from the file that is given.
+ *
+ * The proxy and the setup of the machine read the file of the machine, and
+ * the tests give them a file of their own, so that they never touch the
+ * machine they run on.
+ */
+export function loadMachineSetup(configPath: string = GLOBAL_CONFIG_PATH): SetupConfig {
+  return mergeConfig(defaultConfig(), readJsonFile(configPath)).setup
+}
+
 function readPackageJson(dir: string): Record<string, unknown> {
   return asRecord(readJsonFile(join(dir, "package.json")))
 }
 
-function packageManager(dir: string): "npm" | "pnpm" | "yarn" | "bun" {
+/** The package manager of a project, from its lockfile. */
+export function packageManagerOf(dir: string): "npm" | "pnpm" | "yarn" | "bun" {
   if (existsSync(join(dir, "pnpm-lock.yaml"))) return "pnpm"
   if (existsSync(join(dir, "yarn.lock"))) return "yarn"
   if (existsSync(join(dir, "bun.lockb")) || existsSync(join(dir, "bun.lock"))) return "bun"
   return "npm"
+}
+
+function packageManager(dir: string): "npm" | "pnpm" | "yarn" | "bun" {
+  return packageManagerOf(dir)
 }
 
 /**

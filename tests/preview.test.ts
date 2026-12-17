@@ -1,0 +1,436 @@
+import { createServer, type Server } from "node:http"
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, describe, expect, it } from "vitest"
+import {
+  containerNameOf,
+  detectStack,
+  findFreePort,
+  generateDockerfile,
+  imageNameOf,
+  preferredPortOf,
+  previewContextFor,
+  previewEnv,
+  projectNameOf,
+  stackWithOverride,
+  startPreview,
+  stopPreview,
+  waitForReady,
+} from "../preview.ts"
+import { loadRoutes } from "../routes.ts"
+import type { CommandRunner } from "../runner.ts"
+import type { CommandResult } from "../types.ts"
+
+const DOMAIN = "local.test"
+const DEV_DOMAIN = "dev.local.test"
+
+const cleanups: (() => Promise<void> | void)[] = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+/** A project with the files that are given. */
+function project(files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), "flow-project-"))
+  const directory = join(root, "my-app")
+  mkdirSync(directory, { recursive: true })
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(directory, name), content)
+  }
+  return directory
+}
+
+/** A server that answers every request. */
+async function startServer(): Promise<{ port: number; stop: () => Promise<void> }> {
+  const server: Server = createServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "text/plain" })
+    response.end("the preview answers")
+  })
+  await new Promise<void>((resolve) => server.listen(0, resolve))
+  const address = server.address()
+  const port = typeof address === "object" && address ? address.port : 0
+  const stop = async (): Promise<void> => {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+  cleanups.push(stop)
+  return { port, stop }
+}
+
+/** A runner that answers like a machine with a working Docker. */
+function stubbedDocker(answers: Record<string, CommandResult> = {}): { runner: CommandRunner; calls: string[] } {
+  const calls: string[] = []
+  const runner: CommandRunner = async (command) => {
+    calls.push(command)
+    for (const [prefix, answer] of Object.entries(answers)) {
+      if (command.startsWith(prefix)) return answer
+    }
+    return { ok: true, exitCode: 0, output: "", timedOut: false }
+  }
+  return { runner, calls }
+}
+
+describe("the stack of a project", () => {
+  it("recognizes Next.js", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ dependencies: { next: "15.0.0" }, scripts: { build: "next build" } }),
+    })
+    const stack = detectStack(directory)
+    expect(stack.id).toBe("next")
+    expect(stack.label).toBe("Next.js")
+    expect(stack.buildCommand).toBe("npm run build")
+    expect(stack.startCommand).toContain("next start")
+    expect(stack.port).toBe(3000)
+  })
+
+  it("recognizes Vite", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ devDependencies: { vite: "6.0.0" } }),
+      "vite.config.ts": "export default {}",
+    })
+    const stack = detectStack(directory)
+    expect(stack.id).toBe("vite")
+    expect(stack.buildCommand).toBe("npx vite build")
+    expect(stack.startCommand).toContain("vite preview")
+    expect(stack.port).toBe(4173)
+  })
+
+  it("recognizes Nuxt", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ devDependencies: { nuxt: "3.0.0" } }),
+    })
+    const stack = detectStack(directory)
+    expect(stack.id).toBe("nuxt")
+    expect(stack.startCommand).toContain(".output/server/index.mjs")
+  })
+
+  it("recognizes Astro", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ devDependencies: { astro: "5.0.0" } }),
+      "astro.config.mjs": "export default {}",
+    })
+    const stack = detectStack(directory)
+    expect(stack.id).toBe("astro")
+    expect(stack.outputDir).toBe("dist")
+  })
+
+  it("recognizes a static build", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "vite build" } }),
+      dist: "",
+    })
+    const stack = detectStack(directory)
+    expect(stack.id).toBe("static")
+    expect(stack.outputDir).toBe("dist")
+  })
+
+  it("recognizes a Node server", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { start: "node server.js" } }),
+    })
+    const stack = detectStack(directory)
+    expect(stack.id).toBe("node")
+    expect(stack.startCommand).toBe("npm run start")
+  })
+
+  it("takes the package manager of the project", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "vite build" } }),
+      "pnpm-lock.yaml": "",
+    })
+    expect(detectStack(directory).packageManager).toBe("pnpm")
+    expect(detectStack(directory).buildCommand).toBe("pnpm run build")
+  })
+
+  it("lets the project say how it is built", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ dependencies: { next: "15.0.0" } }),
+    })
+    const detected = detectStack(directory)
+    const stack = stackWithOverride(detected, {
+      buildCommand: "pnpm build:custom",
+      startCommand: "pnpm start:custom",
+      port: 4000,
+      readyPath: "/healthz",
+      timeoutMs: 1234,
+    })
+    expect(stack.buildCommand).toBe("pnpm build:custom")
+    expect(stack.startCommand).toBe("pnpm start:custom")
+    expect(stack.port).toBe(4000)
+    expect(stack.readyPath).toBe("/healthz")
+    expect(stack.timeoutMs).toBe(1234)
+  })
+
+  it("keeps the port of the stack in the command that starts it", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ dependencies: { next: "15.0.0" } }),
+    })
+    const stack = stackWithOverride(detectStack(directory), { port: 4321 })
+    expect(stack.startCommand).toContain("-p 4321")
+  })
+
+  it("ignores a stack that the plugin does not know", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ dependencies: { next: "15.0.0" } }),
+    })
+    const stack = stackWithOverride(detectStack(directory), { stack: "svelte-kit" })
+    expect(stack.id).toBe("next")
+    expect(stack.startCommand).toContain("next start")
+  })
+})
+
+describe("the image of a preview", () => {
+  it("installs the dependencies with the lockfile of the project", () => {
+    const directory = project({
+      "package.json": JSON.stringify({
+        dependencies: { next: "15.0.0" },
+        scripts: { build: "next build" },
+      }),
+      "package-lock.json": "{}",
+    })
+    const stack = detectStack(directory)
+    const dockerfile = generateDockerfile({
+      stack,
+      hasLockfile: true,
+      hasPackageJson: true,
+      project: "my-app",
+      projectDir: directory,
+    })
+    expect(dockerfile).toContain("COPY package.json package-lock.json ./")
+    expect(dockerfile).toContain("RUN npm ci --no-audit --no-fund")
+    expect(dockerfile).toContain("RUN npm run build")
+    expect(dockerfile).toContain("EXPOSE 3000")
+  })
+
+  it("copies the lockfile only when the project has one", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "next build" } }),
+    })
+    const stack = detectStack(directory)
+    const dockerfile = generateDockerfile({
+      stack,
+      hasLockfile: false,
+      hasPackageJson: true,
+      project: "my-app",
+      projectDir: directory,
+    })
+    expect(dockerfile).toContain("COPY package.json ./")
+    expect(dockerfile).not.toContain("package-lock.json")
+  })
+
+  it("builds inside the image and starts the server of the stack", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "vite build" } }),
+      "vite.config.ts": "export default {}",
+    })
+    const stack = detectStack(directory)
+    const dockerfile = generateDockerfile({
+      stack,
+      hasLockfile: false,
+      hasPackageJson: true,
+      project: "my-app",
+      projectDir: directory,
+    })
+    expect(dockerfile).toContain("RUN npm install --no-audit --no-fund")
+    expect(dockerfile).toContain("RUN npm run build")
+    expect(dockerfile).toContain("CMD npx vite preview --host 0.0.0.0 --port 4173 --strictPort")
+  })
+})
+
+describe("the ports of the previews", () => {
+  it("keeps the ports of the proxy free", () => {
+    for (const project of ["my-app", "other", "a"]) {
+      for (const kind of ["production", "development"] as const) {
+        const port = preferredPortOf(project, kind)
+        expect([80, 443, 8080, 8443]).not.toContain(port)
+      }
+    }
+  })
+
+  it("gives two previews of the same project two ports", () => {
+    const production = preferredPortOf("my-app", "production")
+    const development = preferredPortOf("my-app", "development")
+    expect(production).not.toBe(development)
+  })
+
+  it("takes a port that nothing listens on", async () => {
+    const taken = new Set<number>()
+    const first = await findFreePort(preferredPortOf("my-app", "development"), taken)
+    taken.add(first)
+    const second = await findFreePort(preferredPortOf("my-app", "development"), taken)
+    expect(second).not.toBe(first)
+  })
+})
+
+describe("the readiness of a preview", () => {
+  it("waits until the path answers", async () => {
+    const server = await startServer()
+    const ready = await waitForReady(server.port, "/", 5_000)
+    expect(ready.ok).toBe(true)
+  })
+
+  it("gives up when the preview does not answer", async () => {
+    const ready = await waitForReady(1, "/", 1_000)
+    expect(ready.ok).toBe(false)
+    expect(ready.detail?.length).toBeGreaterThan(0)
+  })
+})
+
+describe("the environment of the test command", () => {
+  it("names the preview and the certificate of the machine", () => {
+    const directory = project({
+      "package.json": JSON.stringify({ dependencies: { next: "15.0.0" } }),
+    })
+    const preview = previewContextFor({
+      projectDir: directory,
+      setup: { domain: DOMAIN },
+      stateDir: "/state/of/the/machine",
+    })
+    expect(preview).toBeTruthy()
+    expect(preview?.host).toBe(`my-app.${DEV_DOMAIN}`)
+    expect(preview?.url).toBe(`https://my-app.${DEV_DOMAIN}/`)
+
+    const env = previewEnv(preview)
+    expect(env.FLOW_DEV_URL).toBe(`https://my-app.${DEV_DOMAIN}/`)
+    expect(env.FLOW_DEV_HOST).toBe(`my-app.${DEV_DOMAIN}`)
+    expect(env.FLOW_PROXY_CA).toContain("ca.crt")
+    expect(env.NODE_EXTRA_CA_CERTS).toBe(env.FLOW_PROXY_CA)
+    expect(env.SSL_CERT_FILE).toBe(env.FLOW_PROXY_CA)
+    expect(env.CURL_CA_BUNDLE).toBe(env.FLOW_PROXY_CA)
+  })
+
+  it("has no preview without a local domain", () => {
+    expect(previewContextFor({ projectDir: "/tmp", setup: {} })).toBeUndefined()
+    expect(previewEnv(undefined)).toEqual({})
+  })
+})
+
+describe("the preview of a project", () => {
+  it("registers the route only when the preview answers", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "next build" } }),
+    })
+    const { runner, calls } = stubbedDocker()
+
+    const result = await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      stack: detectStack(directory),
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(result.ok).toBe(true)
+    expect(result.host).toBe(`my-app.${DEV_DOMAIN}`)
+    expect(result.url).toBe(`https://my-app.${DEV_DOMAIN}/`)
+    expect(result.port).toBe(server.port)
+    expect(calls.some((call) => call.startsWith("docker build"))).toBe(true)
+    expect(calls.some((call) => call.startsWith("docker create"))).toBe(true)
+    expect(calls.some((call) => call.startsWith("docker start"))).toBe(true)
+
+    const routes = loadRoutes(join(stateDir, "routes.json")).routes
+    expect(routes.length).toBe(1)
+    expect(routes[0]?.project).toBe("my-app")
+    expect(routes[0]?.kind).toBe("development")
+    expect(routes[0]?.port).toBe(server.port)
+  })
+
+  it("reports the output of the container when the preview does not become ready", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "next build" } }),
+    })
+    const { runner } = stubbedDocker({
+      "docker logs": { ok: true, exitCode: 0, output: "the container says it is broken", timedOut: false },
+    })
+    const stack = { ...detectStack(directory), timeoutMs: 1_000 }
+
+    const result = await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      stack,
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: 1,
+    })
+
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain("did not answer")
+    expect(result.output).toContain("the container says it is broken")
+    const routes = loadRoutes(join(stateDir, "routes.json")).routes
+    expect(routes.length).toBe(0)
+  })
+
+  it("removes the container and the route when the preview ends", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "next build" } }),
+    })
+    const { runner, calls } = stubbedDocker()
+
+    await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      stack: detectStack(directory),
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    await stopPreview({ project: "my-app", kind: "development", stateDir, runner })
+    expect(calls.some((call) => call.startsWith("docker rm --force"))).toBe(true)
+    const routes = loadRoutes(join(stateDir, "routes.json")).routes
+    expect(routes.length).toBe(0)
+  })
+
+  it("names the container and the image of a preview", () => {
+    expect(containerNameOf("my-app", "production")).toBe("flow-preview-my-app-production")
+    expect(imageNameOf("my-app", "production", 42)).toBe("flow-preview/my-app-production:42")
+    expect(projectNameOf("/srv/projects/My App")).toBe("my-app")
+  })
+
+  it("builds a project with its own Dockerfile in its own folder", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({
+      Dockerfile: "FROM node:22-alpine\n",
+      "package.json": JSON.stringify({ scripts: { build: "next build" } }),
+    })
+    const { runner, calls } = stubbedDocker()
+
+    await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "production",
+      stack: detectStack(directory),
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    const build = calls.find((call) => call.startsWith("docker build"))
+    expect(build).toBeTruthy()
+    expect(build).toContain(`--file '${join(directory, "Dockerfile")}'`)
+    expect(existsSync(join(directory, "Dockerfile"))).toBe(true)
+  })
+})

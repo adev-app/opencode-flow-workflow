@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest"
 import {
   mergeSetupAnswers,
   missingSetupQuestions,
+  proposeProjectsRoot,
   validateAnswers,
   validateDomain,
   validateDnsIp,
@@ -113,6 +114,15 @@ describe("the validation of the wizard", () => {
     expect(questions.map((question) => question.key)).toEqual(["dnsIp", "projectsRoot"])
     expect(missingSetupQuestions({ domain: "local.test", dnsIp: "127.0.0.1", projectsRoot: "/tmp" }).length).toBe(0)
   })
+
+  it("proposes the folder of the projects of the machine", () => {
+    // The folder that is already there wins over every proposal.
+    expect(proposeProjectsRoot({ current: "/data/projects" })).toBe("/data/projects")
+    // The shared folder of the machine, when it can be created.
+    expect(proposeProjectsRoot({ home: "/home/you", canCreate: () => true })).toBe("/srv/projects")
+    // The folder of the human, when the shared one cannot be created.
+    expect(proposeProjectsRoot({ home: "/home/you", canCreate: () => false })).toBe("/home/you/projects")
+  })
 })
 
 describe("the merge of the settings of the machine", () => {
@@ -121,6 +131,27 @@ describe("the merge of the settings of the machine", () => {
     expect(merge.setup.domain).toBe("mine.test")
     expect(merge.setup.dnsIp).toBe("127.0.0.1")
     expect(merge.changed).toEqual(["dnsIp"])
+    expect(merge.kept).toEqual(["domain"])
+  })
+
+  it("changes a key that the human asked to change", () => {
+    const merge = mergeSetupAnswers(
+      { setup: { domain: "mine.test" } },
+      { domain: "other.test" },
+      { overwrite: ["domain"] },
+    )
+    expect(merge.setup.domain).toBe("other.test")
+    expect(merge.changed).toEqual(["domain"])
+    expect(merge.kept).toEqual([])
+  })
+
+  it("changes nothing when the answer that is asked to change is the same", () => {
+    const merge = mergeSetupAnswers(
+      { setup: { domain: "mine.test" } },
+      { domain: "mine.test" },
+      { overwrite: ["domain"] },
+    )
+    expect(merge.changed).toEqual([])
     expect(merge.kept).toEqual(["domain"])
   })
 

@@ -6,6 +6,13 @@ import {
   slugify,
 } from "./config.ts"
 import {
+  previewContextFor,
+  previewEnv,
+  startPreview,
+  stopPreview,
+  type PreviewContext,
+} from "./preview.ts"
+import {
   ensureSafeDirectory,
   gitBranch,
   gitCommitAll,
@@ -33,7 +40,7 @@ import {
   MARKER_APPROVED,
   MARKER_CHANGES,
 } from "./protocol.ts"
-import type { CheckOutcome, Ctx, FlowConfig, FlowRecord } from "./types.ts"
+import type { CheckOutcome, Ctx, FlowConfig, FlowRecord, PreviewInfo } from "./types.ts"
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -248,7 +255,13 @@ async function closeWorkerSessions(ctx: Ctx, flow: FlowRecord, config: FlowConfi
   }
 }
 
-async function runChecks(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<CheckOutcome[]> {  const outcomes: CheckOutcome[] = []
+async function runChecks(
+  ctx: Ctx,
+  flow: FlowRecord,
+  config: FlowConfig,
+  env: Record<string, string> = {},
+): Promise<CheckOutcome[]> {
+  const outcomes: CheckOutcome[] = []
   for (const check of config.checks) {
     if (!check.command) continue
     const result = await runCommand({
@@ -257,6 +270,7 @@ async function runChecks(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promis
       timeoutMs: check.timeoutMs ?? config.test.timeoutMs,
       env: {
         ...config.test.env,
+        ...env,
         FLOW_BASE_SHA: flow.baseSha ?? "",
         FLOW_WORKTREE: flow.worktreeDir ?? "",
       },
@@ -306,6 +320,9 @@ function flowSummary(flow: FlowRecord): string {
 
 /** The whole pipeline: worktree, implementer, tests, checks, reviewer, merge. */
 export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<void> {
+  // The preview of the project. It is built again after every change of the
+  // implementer, so that the tests run against the code of the task.
+  let preview: PreviewContext | undefined
   try {
     // The limits of the task win over the limits of the configuration. They
     // apply to this flow only.
@@ -366,8 +383,19 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       `[flow ${flow.id}] The implementer started in ${flow.worktreeDir} on branch ${flow.branch}.`,
     )
 
+    // The preview of the project. The workers get its URL, so that the
+    // reviewer can look at the change in the browser.
+    preview = previewContextFor({
+      projectDir: flow.projectDir,
+      ...(flow.worktreeDir ? { worktreeDir: flow.worktreeDir } : {}),
+      override: config.preview,
+    })
+    const previewInfo: PreviewInfo | undefined = preview
+      ? { url: preview.url, host: preview.host }
+      : undefined
+
     // ------------------------------------------------------- implement, verify
-    let prompt = buildImplementerPrompt(flow, flow.testCommand)
+    let prompt = buildImplementerPrompt(flow, flow.testCommand, previewInfo)
     let report = ""
     let testOutput = ""
     let checkOutcomes: CheckOutcome[] = []
@@ -383,16 +411,22 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       )
       report = parseReport(implementerText)
 
+      // The preview of the worktree, built with the code of the implementer.
+      // The tests of the project run against it.
+      const built = await buildDevelopmentPreview(ctx, flow, config, preview)
+      const env = {
+        ...config.test.env,
+        ...built.env,
+        FLOW_BASE_SHA: flow.baseSha ?? "",
+        FLOW_WORKTREE: flow.worktreeDir ?? "",
+      }
+
       flow.state = "testing"
       const test = await runCommand({
         command: flow.testCommand!,
         cwd: flow.worktreeDir!,
         timeoutMs: config.test.timeoutMs,
-        env: {
-          ...config.test.env,
-          FLOW_BASE_SHA: flow.baseSha ?? "",
-          FLOW_WORKTREE: flow.worktreeDir ?? "",
-        },
+        env,
       })
       testOutput = test.output
       if (test.exitCode === 127) {
@@ -418,7 +452,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       }
 
       flow.state = "checking"
-      checkOutcomes = await runChecks(ctx, flow, config)
+      checkOutcomes = await runChecks(ctx, flow, config, built.env)
       const blocking = checkOutcomes.filter((outcome) => !outcome.ok && outcome.severity === "error")
       if (blocking.length > 0) {
         flow.fixRounds++
@@ -463,6 +497,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
           checks: checkOutcomes,
           diffStat,
           baseSha: flow.baseSha ?? "HEAD",
+          ...(previewInfo ? { preview: previewInfo } : {}),
         }),
         limits.stepTimeoutMs,
         MARKER_APPROVED,
@@ -524,6 +559,26 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       } catch {}
     }
 
+    // The production preview of the project that was merged. It stays until
+    // the next flow of the project replaces it. A failure of the preview is
+    // reported, but it never blocks the merge.
+    const production = await buildProductionPreview(ctx, flow, config, preview)
+    if (production.url) {
+      await sendUpdate(
+        ctx,
+        flow,
+        config,
+        `[flow ${flow.id}] The production preview of the project is at ${production.url}.`,
+      )
+    } else if (production.detail) {
+      await sendUpdate(
+        ctx,
+        flow,
+        config,
+        `[flow ${flow.id}] The production preview of the project is not there: ${production.detail}`,
+      )
+    }
+
     flow.state = "done"
     flow.result = mergeNote
     const summary = [
@@ -536,10 +591,14 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       `Checks: ${checkOutcomes.length === 0 ? "none configured" : checkOutcomes.map((o) => `${o.name}: ${o.ok ? "passed" : "failed"}`).join(", ")}`,
       `Review: approved`,
       mergeNote,
+      production.url ? `Production preview: ${production.url}` : "",
+      production.url ? "" : `Production preview: not there (${production.detail})`,
       "",
       "Implementation report:",
       report || "(none)",
-    ].join("\n")
+    ]
+      .filter((line) => line.length > 0)
+      .join("\n")
     await sendUpdate(ctx, flow, config, summary)
   } catch (error) {
     // A flow that was cancelled on purpose keeps that state.
@@ -562,7 +621,104 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
     // The workers of the flow are closed in every case: interrupted when they
     // still run, archived when they are done.
     await closeWorkerSessions(ctx, flow, config)
+    // The development preview and its container go with the flow. The
+    // production preview stays: it serves the project until the next flow
+    // replaces it.
+    if (preview) {
+      try {
+        await stopPreview({
+          project: preview.project,
+          kind: "development",
+          stateDir: preview.stateDir,
+        })
+      } catch {}
+    }
   }
+}
+
+/**
+ * Build the preview of the worktree and wait for it.
+ *
+ * The tests of the project run against the preview, so it is built with the
+ * code of the implementer. A preview that does not become ready is
+ * reported with the output of its container, and the flow goes on: the tests
+ * run without it.
+ */
+async function buildDevelopmentPreview(
+  ctx: Ctx,
+  flow: FlowRecord,
+  config: FlowConfig,
+  preview: PreviewContext | undefined,
+): Promise<{ env: Record<string, string>; detail: string }> {
+  if (!preview) {
+    return {
+      env: {},
+      detail: "The machine has no local domain, so the project has no preview.",
+    }
+  }
+  const result = await startPreview({
+    projectDir: flow.worktreeDir!,
+    project: preview.project,
+    kind: "development",
+    stack: preview.stack,
+    domain: preview.domain,
+    devDomain: preview.devDomain,
+    stateDir: preview.stateDir,
+  })
+  if (!result.ok) {
+    const detail = [result.reason, result.output]
+      .filter((line): line is string => typeof line === "string" && line.length > 0)
+      .join("\n")
+    await sendUpdate(
+      ctx,
+      flow,
+      config,
+      `[flow ${flow.id}] The preview of the worktree is not there: ${detail}`,
+    )
+    return { env: {}, detail }
+  }
+  flow.previewUrl = result.url
+  await sendUpdate(
+    ctx,
+    flow,
+    config,
+    `[flow ${flow.id}] The preview of the worktree is at ${result.url}. The tests of the project run against it.`,
+  )
+  return { env: previewEnv(preview), detail: result.url ?? preview.url }
+}
+
+/**
+ * Build the production preview of the project that was merged.
+ *
+ * A failure of the preview is reported, but it never blocks the merge: the
+ * work of the task is already in the base branch.
+ */
+async function buildProductionPreview(
+  ctx: Ctx,
+  flow: FlowRecord,
+  config: FlowConfig,
+  preview: PreviewContext | undefined,
+): Promise<{ url?: string; detail: string }> {
+  if (!preview) {
+    return { detail: "The machine has no local domain, so the project has no preview." }
+  }
+  const result = await startPreview({
+    projectDir: flow.projectDir,
+    project: preview.project,
+    kind: "production",
+    stack: preview.stack,
+    domain: preview.domain,
+    devDomain: preview.devDomain,
+    stateDir: preview.stateDir,
+  })
+  if (!result.ok) {
+    const detail = [result.reason, result.output]
+      .filter((line): line is string => typeof line === "string" && line.length > 0)
+      .join("\n")
+    return { detail }
+  }
+  flow.productionUrl = result.url
+  return { url: result.url, detail: result.url ?? "" }
 }
 
 export { slugify }
