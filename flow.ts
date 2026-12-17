@@ -1,11 +1,19 @@
 import { mkdirSync, rmSync } from "node:fs"
 import { join, resolve } from "node:path"
 import {
+  FLOW_STATE_DIR,
   detectTestCommand,
   parseModelRef,
   slugify,
   testCategoriesOf,
 } from "./config.ts"
+import {
+  ghHostsPath,
+  gitRemoteUrl,
+  pushBranch,
+  readGithubToken,
+  type PushReport,
+} from "./github.ts"
 import {
   previewContextFor,
   previewEnv,
@@ -382,6 +390,8 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
   // The preview of the project. It is built again after every change of the
   // implementer, so that the tests run against the code of the task.
   let preview: PreviewContext | undefined
+  // Whether the reviewer approved the change. The push of the merge needs it.
+  let approved = false
   try {
     // The limits of the task win over the limits of the configuration. They
     // apply to this flow only.
@@ -571,6 +581,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
         )
       }
       if (verdict.approved) {
+        approved = true
         flow.state = "merging"
         break
       }
@@ -621,6 +632,11 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       } catch {}
     }
 
+    // The push of the merge. It happens only when the reviewer approved the
+    // change, the merge landed on the base branch and the project has a
+    // remote. Every other case pushes nothing and says why.
+    const push = await pushMerge(flow, config, mergeNote.startsWith("Merged"), approved)
+
     // The production preview of the project that was merged. It stays until
     // the next flow of the project replaces it. A failure of the preview is
     // reported, but it never blocks the merge.
@@ -653,6 +669,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       `Checks: ${checkOutcomes.length === 0 ? "none configured" : checkOutcomes.map((o) => `${o.name}: ${o.ok ? "passed" : "failed"}`).join(", ")}`,
       `Review: approved`,
       mergeNote,
+      push.detail,
       production.url ? `Production preview: ${production.url}` : "",
       production.url ? "" : `Production preview: not there (${production.detail})`,
       "",
@@ -677,6 +694,9 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       "",
       `Reason:\n${flow.error}`,
       flow.worktreeDir ? `\nThe worktree ${flow.worktreeDir} still holds the work.` : "",
+      approved
+        ? "\nNothing was pushed to the remote: the change was not merged into the base branch."
+        : "\nNothing was pushed to the remote: the reviewer did not approve the change.",
     ].join("\n")
     await sendUpdate(ctx, flow, config, message)
   } finally {
@@ -696,6 +716,97 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       } catch {}
     }
   }
+}
+
+/**
+ * May the flow push the merge?
+ *
+ * The push happens only when the reviewer approved the change, the merge
+ * landed on the base branch and the project has a remote. Every other case
+ * pushes nothing and says why: a conflict, an escalation, a missing review,
+ * no remote, no token.
+ */
+export function mayPushMerge(options: {
+  /** True when the reviewer approved the change. */
+  approved: boolean
+  /** True when the merge landed on the base branch. */
+  merged: boolean
+  /** True when the project has a remote. */
+  hasRemote: boolean
+  /** True when the machine has a token of GitHub. */
+  hasToken: boolean
+}): { ok: boolean; reason: string } {
+  if (!options.approved) {
+    return { ok: false, reason: "Nothing was pushed: the reviewer did not approve the change." }
+  }
+  if (!options.merged) {
+    return {
+      ok: false,
+      reason: "Nothing was pushed: the change was not merged into the base branch.",
+    }
+  }
+  if (!options.hasRemote) {
+    return { ok: false, reason: "Nothing was pushed: the project has no remote." }
+  }
+  if (!options.hasToken) {
+    return {
+      ok: false,
+      reason: "Nothing was pushed: there is no GitHub token on the machine.",
+    }
+  }
+  return { ok: true, reason: "" }
+}
+
+/**
+ * The push of the merge.
+ *
+ * The push never rewrites the history: no force, no tags, and only the base
+ * branch of the merge.
+ */
+async function pushMerge(
+  flow: FlowRecord,
+  config: FlowConfig,
+  merged: boolean,
+  approved: boolean,
+): Promise<PushReport> {
+  const token = readGithubToken({
+    hostsPath: ghHostsPath(),
+    stateDir: FLOW_STATE_DIR,
+    ...(config.setup.githubOrganization ? { organization: config.setup.githubOrganization } : {}),
+    ...(config.setup.githubAccount ? { account: config.setup.githubAccount } : {}),
+  })
+  const remote = await gitRemoteUrl({ dir: flow.projectDir })
+  const decision = mayPushMerge({
+    approved,
+    merged,
+    hasRemote: Boolean(remote),
+    hasToken: Boolean(token),
+  })
+  if (!decision.ok) {
+    return { pushed: false, commits: [], detail: decision.reason }
+  }
+  const branch = flow.baseBranch
+  if (!branch) {
+    return {
+      pushed: false,
+      commits: [],
+      detail: "Nothing was pushed: the flow does not know the base branch.",
+    }
+  }
+  const secret = token?.token
+  if (!secret) {
+    return {
+      pushed: false,
+      commits: [],
+      detail: "Nothing was pushed: there is no GitHub token on the machine.",
+    }
+  }
+  return pushBranch({
+    dir: flow.projectDir,
+    branch,
+    stateDir: FLOW_STATE_DIR,
+    token: secret,
+  })
 }
 
 /**
