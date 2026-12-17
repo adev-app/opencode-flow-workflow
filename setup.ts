@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from "node:path"
 import { ensureCertificateAuthority, installTrustedCertificate } from "./ca.ts"
 import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
 import { checkLocalDns } from "./dns.ts"
-import { runShell, type CommandRunner } from "./runner.ts"
+import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
 import type { SetupConfig, SetupOutcome, SetupQuestion, SetupReport } from "./types.ts"
 
 /**
@@ -578,7 +578,7 @@ export async function ensureDockerNetwork(
   network: string,
   runner: CommandRunner = runShell,
 ): Promise<{ ok: boolean; created: boolean; detail: string }> {
-  const inspect = await runner(`docker network inspect ${quoteArgument(network)}`, { timeoutMs: 60_000 })
+  const inspect = await runner(`docker network inspect ${shellQuote(network)}`, { timeoutMs: 60_000 })
   if (inspect.ok) {
     return {
       ok: true,
@@ -586,7 +586,7 @@ export async function ensureDockerNetwork(
       detail: `The Docker network ${network} is already there.`,
     }
   }
-  const create = await runner(`docker network create ${quoteArgument(network)}`, { timeoutMs: 120_000 })
+  const create = await runner(`docker network create ${shellQuote(network)}`, { timeoutMs: 120_000 })
   if (!create.ok) {
     return {
       ok: false,
@@ -595,11 +595,6 @@ export async function ensureDockerNetwork(
     }
   }
   return { ok: true, created: true, detail: `The Docker network ${network} was created.` }
-}
-
-/** A value inside a shell command. */
-function quoteArgument(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 /** The first DNS server of the machine, when it can be read. */

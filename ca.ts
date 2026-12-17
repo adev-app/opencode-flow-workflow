@@ -1,7 +1,7 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { CommandRunner } from "./runner.ts"
-import { runShell } from "./runner.ts"
+import { runShell, shellQuote } from "./runner.ts"
 
 /**
  * The certificate authority of the machine.
@@ -56,11 +56,6 @@ export type TrustResult = {
 const ROOT_DAYS = 3650
 const LEAF_DAYS = 825
 
-/** A path or a value inside a shell command. */
-function quote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`
-}
-
 /** The names the leaf certificate of the machine covers. */
 export function certificateNames(domain: string, devDomain: string): string[] {
   return [`*.${domain}`, `*.${devDomain}`, `ca.${domain}`]
@@ -91,7 +86,7 @@ export async function certificateExpiry(
   runner: CommandRunner,
   path: string,
 ): Promise<Date | undefined> {
-  const result = await runner(`openssl x509 -enddate -noout -in ${quote(path)}`, { timeoutMs: 30_000 })
+  const result = await runner(`openssl x509 -enddate -noout -in ${shellQuote(path)}`, { timeoutMs: 30_000 })
   if (!result.ok) return undefined
   const line = result.output.split("\n").find((entry) => entry.includes("notAfter="))
   if (!line) return undefined
@@ -139,8 +134,8 @@ export async function ensureCertificateAuthority(options: {
       [
         "openssl req -x509 -newkey rsa:2048 -nodes -sha256",
         `-days ${ROOT_DAYS}`,
-        `-keyout ${quote(paths.caKey)}`,
-        `-out ${quote(paths.caCert)}`,
+        `-keyout ${shellQuote(paths.caKey)}`,
+        `-out ${shellQuote(paths.caCert)}`,
         `-subj "/CN=Flow local CA"`,
         `-addext "basicConstraints=critical,CA:TRUE"`,
         `-addext "keyUsage=critical,keyCertSign,cRLSign"`,
@@ -159,7 +154,7 @@ export async function ensureCertificateAuthority(options: {
   const leafExists = existsSync(paths.leafKey) && existsSync(paths.leafCert)
   if (leafExists) {
     const check = await runner(
-      `openssl x509 -checkend ${renewBeforeDays * 24 * 60 * 60} -noout -in ${quote(paths.leafCert)}`,
+      `openssl x509 -checkend ${renewBeforeDays * 24 * 60 * 60} -noout -in ${shellQuote(paths.leafCert)}`,
       { cwd: dir, timeoutMs: 30_000 },
     )
     if (check.ok) {
@@ -181,9 +176,9 @@ export async function ensureCertificateAuthority(options: {
   const request = await runner(
     [
       "openssl req -new -nodes -sha256",
-      `-keyout ${quote(paths.leafKey)}`,
-      `-out ${quote(paths.request)}`,
-      `-config ${quote(paths.config)}`,
+      `-keyout ${shellQuote(paths.leafKey)}`,
+      `-out ${shellQuote(paths.request)}`,
+      `-config ${shellQuote(paths.config)}`,
     ].join(" "),
     { cwd: dir, timeoutMs: 120_000 },
   )
@@ -195,14 +190,14 @@ export async function ensureCertificateAuthority(options: {
   const sign = await runner(
     [
       "openssl x509 -req",
-      `-in ${quote(paths.request)}`,
-      `-CA ${quote(paths.caCert)}`,
-      `-CAkey ${quote(paths.caKey)}`,
+      `-in ${shellQuote(paths.request)}`,
+      `-CA ${shellQuote(paths.caCert)}`,
+      `-CAkey ${shellQuote(paths.caKey)}`,
       "-CAcreateserial",
-      `-out ${quote(paths.leafCert)}`,
+      `-out ${shellQuote(paths.leafCert)}`,
       `-days ${LEAF_DAYS}`,
       "-sha256",
-      `-extfile ${quote(paths.config)}`,
+      `-extfile ${shellQuote(paths.config)}`,
       "-extensions ext",
     ].join(" "),
     { cwd: dir, timeoutMs: 120_000 },
@@ -282,7 +277,7 @@ export async function installTrustedCertificate(options: {
 
   if (platform === "darwin") {
     const result = await runner(
-      `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ${quote(options.certPath)}`,
+      `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ${shellQuote(options.certPath)}`,
       { timeoutMs: 60_000 },
     )
     if (!result.ok) {

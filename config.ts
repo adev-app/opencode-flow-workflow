@@ -29,6 +29,7 @@ export function defaultConfig(): FlowConfig {
     models: {},
     sessions: { archiveOnFinish: true },
     progressUpdates: "milestones",
+    preview: {},
     setup: {},
   }
 }
@@ -79,6 +80,7 @@ export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
     models: { ...base.models, ...asRecord(over.models) } as FlowConfig["models"],
     sessions: { ...base.sessions, ...asRecord(over.sessions) } as FlowConfig["sessions"],
     progressUpdates: (over.progressUpdates as FlowConfig["progressUpdates"]) ?? base.progressUpdates,
+    preview: { ...base.preview, ...asRecord(over.preview) } as FlowConfig["preview"],
     setup: { ...base.setup, ...asRecord(over.setup) } as FlowConfig["setup"],
   }
   return out
@@ -118,11 +120,16 @@ function readPackageJson(dir: string): Record<string, unknown> {
   return asRecord(readJsonFile(join(dir, "package.json")))
 }
 
-function packageManager(dir: string): "npm" | "pnpm" | "yarn" | "bun" {
+/** The package manager of a project, from its lockfile. */
+export function packageManagerOf(dir: string): "npm" | "pnpm" | "yarn" | "bun" {
   if (existsSync(join(dir, "pnpm-lock.yaml"))) return "pnpm"
   if (existsSync(join(dir, "yarn.lock"))) return "yarn"
   if (existsSync(join(dir, "bun.lockb")) || existsSync(join(dir, "bun.lock"))) return "bun"
   return "npm"
+}
+
+function packageManager(dir: string): "npm" | "pnpm" | "yarn" | "bun" {
+  return packageManagerOf(dir)
 }
 
 /**

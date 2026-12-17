@@ -1,0 +1,812 @@
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { basename, dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { FLOW_STATE_DIR, asRecord, loadMachineSetup, packageManagerOf, readJsonFile } from "./config.ts"
+import { findRoute, loadRoutes, removeRoute, routesPath, saveRoutes, upsertRoute } from "./routes.ts"
+import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
+import { CA_DIR, devDomainOf } from "./setup.ts"
+import type { PreviewConfig, RouteKind, SetupConfig } from "./types.ts"
+
+/**
+ * The runtime of the previews.
+ *
+ * The plugin builds a project in a container and serves the build: the
+ * production preview of the base checkout under `<project>.<domain>`, the
+ * development preview of the worktree under `<project>.dev.<domain>`.
+ *
+ * Both are builds. The difference between them is the code: the production
+ * preview serves the code that was merged, the development preview serves
+ * the code of the worktree of the task.
+ */
+
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+
+/**
+ * The folders that never belong in the image of a preview.
+ *
+ * The folders of the build stay: a build that writes into a folder that it
+ * does not create itself needs it. The build writes over them anyway.
+ */
+const IGNORED_IN_IMAGE = new Set([
+  "node_modules",
+  ".git",
+  ".next",
+  ".nuxt",
+  ".output",
+  ".turbo",
+  ".cache",
+  "coverage",
+])
+
+/** The stacks the plugin knows. */
+export type PreviewStackId = "next" | "vite" | "nuxt" | "astro" | "static" | "node"
+
+/** How a project is built and served. */
+export type PreviewStack = {
+  id: PreviewStackId
+  /** The name of the stack, in words for the human. */
+  label: string
+  /** The package manager of the project. */
+  packageManager: "npm" | "pnpm" | "yarn" | "bun"
+  /** The command that builds the project inside the container. */
+  buildCommand: string
+  /** The command that starts the server inside the container. */
+  startCommand: string
+  /** The port the server of the container listens on. */
+  port: number
+  /** The path that has to answer before the preview is registered. */
+  readyPath: string
+  /** The milliseconds the preview may take to become ready. */
+  timeoutMs: number
+  /** The folder the static server serves, for a static build. */
+  outputDir?: string
+}
+
+/** The milliseconds a build may take inside the container. */
+export const BUILD_TIMEOUT_MS = 900_000
+
+/** The milliseconds the preview may take to answer. */
+export const READY_TIMEOUT_MS = 300_000
+
+/** The first port of the range of the production previews. */
+const PRODUCTION_PORT_RANGE = 20_000
+
+/** The first port of the range of the development previews. */
+const DEVELOPMENT_PORT_RANGE = 30_000
+
+/** The size of the range of the ports of the previews. */
+const PORT_RANGE_SIZE = 10_000
+
+function packageJsonOf(projectDir: string): Record<string, unknown> {
+  return asRecord(readJsonFile(join(projectDir, "package.json")))
+}
+
+function scriptsOf(projectDir: string): Record<string, string> {
+  const scripts = asRecord(packageJsonOf(projectDir).scripts)
+  const out: Record<string, string> = {}
+  for (const [name, command] of Object.entries(scripts)) {
+    if (typeof command === "string") out[name] = command
+  }
+  return out
+}
+
+function dependenciesOf(projectDir: string): Record<string, string> {
+  const pkg = packageJsonOf(projectDir)
+  const all = { ...asRecord(pkg.dependencies), ...asRecord(pkg.devDependencies) }
+  const out: Record<string, string> = {}
+  for (const [name, version] of Object.entries(all)) {
+    if (typeof version === "string") out[name] = version
+  }
+  return out
+}
+
+function hasFile(projectDir: string, names: string[]): boolean {
+  return names.some((name) => existsSync(join(projectDir, name)))
+}
+
+/** The lockfile of the package manager of the project. */
+export function lockfileOf(projectDir: string): string | undefined {
+  const manager = packageManagerOf(projectDir)
+  if (manager === "pnpm") return "pnpm-lock.yaml"
+  if (manager === "yarn") return "yarn.lock"
+  if (manager === "bun") return "bun.lock"
+  return "package-lock.json"
+}
+
+/**
+ * The stack of the project.
+ *
+ * The frameworks are recognized by their configuration file and by their
+ * dependency. A project without a framework is a static build when it has a
+ * build script, and a Node server when it has a start script.
+ */
+export function detectStack(projectDir: string): PreviewStack {
+  const manager = packageManagerOf(projectDir)
+  const scripts = scriptsOf(projectDir)
+  const dependencies = dependenciesOf(projectDir)
+  const has = (name: string): boolean => typeof dependencies[name] === "string"
+  const run = (script: string): string => `${manager} run ${script}`
+  const build = scripts.build ? run("build") : ""
+
+  if (hasFile(projectDir, ["next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs"]) || has("next")) {
+    return {
+      id: "next",
+      label: "Next.js",
+      packageManager: manager,
+      buildCommand: build || "npx next build",
+      startCommand: "npx next start -H 0.0.0.0 -p 3000",
+      port: 3000,
+      readyPath: "/",
+      timeoutMs: READY_TIMEOUT_MS,
+    }
+  }
+
+  if (hasFile(projectDir, ["vite.config.js", "vite.config.ts", "vite.config.mjs", "vite.config.cjs"]) || has("vite")) {
+    return {
+      id: "vite",
+      label: "Vite",
+      packageManager: manager,
+      buildCommand: build || "npx vite build",
+      startCommand: "npx vite preview --host 0.0.0.0 --port 4173 --strictPort",
+      port: 4173,
+      readyPath: "/",
+      timeoutMs: READY_TIMEOUT_MS,
+    }
+  }
+
+  if (hasFile(projectDir, ["nuxt.config.js", "nuxt.config.ts", "nuxt.config.mjs"]) || has("nuxt")) {
+    return {
+      id: "nuxt",
+      label: "Nuxt",
+      packageManager: manager,
+      buildCommand: build || "npx nuxt build",
+      startCommand: "node .output/server/index.mjs",
+      port: 3000,
+      readyPath: "/",
+      timeoutMs: READY_TIMEOUT_MS,
+    }
+  }
+
+  if (hasFile(projectDir, ["astro.config.mjs", "astro.config.ts", "astro.config.js"]) || has("astro")) {
+    return {
+      id: "astro",
+      label: "Astro",
+      packageManager: manager,
+      buildCommand: build || "npx astro build",
+      startCommand: "node serve.mjs dist 4321",
+      port: 4321,
+      readyPath: "/",
+      timeoutMs: READY_TIMEOUT_MS,
+      outputDir: "dist",
+    }
+  }
+
+  if (scripts.start) {
+    return {
+      id: "node",
+      label: "a Node server",
+      packageManager: manager,
+      buildCommand: build,
+      startCommand: run("start"),
+      port: 3000,
+      readyPath: "/",
+      timeoutMs: READY_TIMEOUT_MS,
+    }
+  }
+
+  const outputDir = ["dist", "build", "out", "public"].find((folder) =>
+    existsSync(join(projectDir, folder)),
+  )
+  return {
+    id: "static",
+    label: "a static build",
+    packageManager: manager,
+    buildCommand: build,
+    startCommand: `node serve.mjs ${outputDir ?? "dist"} 8080`,
+    port: 8080,
+    readyPath: "/",
+    timeoutMs: READY_TIMEOUT_MS,
+    outputDir: outputDir ?? "dist",
+  }
+}
+
+/**
+ * The stack of the project, with what the project says about itself.
+ *
+ * The project wins: it names the build, the start, the port, the readiness
+ * path and the timeout of its preview.
+ */
+export function stackWithOverride(stack: PreviewStack, override: PreviewConfig | undefined): PreviewStack {
+  if (!override) return stack
+  const port = override.port ?? stack.port
+  const startCommand = override.startCommand ?? startCommandFor(stack, port)
+  return {
+    ...stack,
+    ...(override.stack ? { id: override.stack as PreviewStackId, label: override.stack } : {}),
+    ...(override.buildCommand ? { buildCommand: override.buildCommand } : {}),
+    startCommand,
+    port,
+    readyPath: override.readyPath ?? stack.readyPath,
+    timeoutMs: override.timeoutMs ?? stack.timeoutMs,
+  }
+}
+
+/** The command that starts the server of a stack on a port. */
+function startCommandFor(stack: PreviewStack, port: number): string {
+  switch (stack.id) {
+    case "next":
+      return `npx next start -H 0.0.0.0 -p ${port}`
+    case "vite":
+      return `npx vite preview --host 0.0.0.0 --port ${port} --strictPort`
+    case "nuxt":
+      return "node .output/server/index.mjs"
+    case "astro":
+      return `node serve.mjs ${stack.outputDir ?? "dist"} ${port}`
+    case "static":
+      return `node serve.mjs ${stack.outputDir ?? "dist"} ${port}`
+    case "node":
+      return stack.startCommand
+  }
+}
+
+/** The name of the project, as it appears in a hostname. */
+export function projectNameOf(projectDir: string): string {
+  const name = basename(projectDir)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+  return name || "project"
+}
+
+/** The image of the preview of a project. */
+export function imageNameOf(project: string, kind: RouteKind, stamp: number): string {
+  return `flow-preview/${project}-${kind}:${stamp}`
+}
+
+/** The container of the preview of a project. */
+export function containerNameOf(project: string, kind: RouteKind): string {
+  return `flow-preview-${project}-${kind}`
+}
+
+/** The port the preview of a project wants on the machine. */
+export function preferredPortOf(project: string, kind: RouteKind): number {
+  let hash = 0
+  for (const character of project) {
+    hash = (hash * 31 + character.charCodeAt(0)) % PORT_RANGE_SIZE
+  }
+  const base = kind === "production" ? PRODUCTION_PORT_RANGE : DEVELOPMENT_PORT_RANGE
+  return base + hash
+}
+
+/** Is the port free on the machine? */
+export async function isPortFree(port: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const server = createServer()
+    server.once("error", () => resolve(false))
+    server.once("listening", () => {
+      server.close(() => resolve(true))
+    })
+    server.listen(port, "127.0.0.1")
+  })
+}
+
+/**
+ * A port of the machine for a preview.
+ *
+ * The port never belongs to the proxy of the machine, and two previews of
+ * the same project never share one: the production previews and the
+ * development previews live in two ranges of their own.
+ */
+export async function findFreePort(preferred: number, taken: Set<number> = new Set()): Promise<number> {
+  for (let offset = 0; offset < 200; offset += 1) {
+    const port = preferred + offset
+    if (port > 65535) break
+    if (taken.has(port)) continue
+    if (await isPortFree(port)) return port
+  }
+  for (let port = 40_000; port < 41_000; port += 1) {
+    if (taken.has(port)) continue
+    if (await isPortFree(port)) return port
+  }
+  throw new Error("There is no free port on the machine for the preview.")
+}
+
+/** The base image of the package manager of the project. */
+function baseImageOf(stack: PreviewStack): string {
+  if (stack.packageManager === "bun") return "oven/bun:1-alpine"
+  return "node:22-alpine"
+}
+
+/** The command that installs the dependencies with the lockfile of the project. */
+function installCommandOf(stack: PreviewStack, hasLockfile: boolean): string {
+  const manager = stack.packageManager
+  if (manager === "pnpm") {
+    return hasLockfile ? "pnpm install --frozen-lockfile" : "pnpm install"
+  }
+  if (manager === "yarn") {
+    return hasLockfile ? "yarn install --frozen-lockfile" : "yarn install"
+  }
+  if (manager === "bun") {
+    return hasLockfile ? "bun install --frozen-lockfile" : "bun install"
+  }
+  return hasLockfile ? "npm ci --no-audit --no-fund" : "npm install --no-audit --no-fund"
+}
+
+/**
+ * The Dockerfile of a preview.
+ *
+ * The dependencies are installed with the lockfile of the project, and the
+ * build runs inside the image, so that the preview serves the same build
+ * that the machine would serve.
+ */
+export function generateDockerfile(options: {
+  stack: PreviewStack
+  hasLockfile: boolean
+  hasPackageJson: boolean
+  project: string
+  /** The folder of the project. It names the lockfile that is copied. */
+  projectDir: string
+}): string {
+  const { stack, hasLockfile, hasPackageJson, project, projectDir } = options
+  const lines: string[] = [
+    `# The image of the preview of ${project}. It is generated by the flow plugin.`,
+    `FROM ${baseImageOf(stack)}`,
+    "WORKDIR /app",
+  ]
+  if (stack.packageManager === "pnpm") {
+    lines.push("RUN npm install -g pnpm@9")
+  }
+  if (stack.packageManager === "yarn") {
+    lines.push("RUN corepack enable")
+  }
+  if (hasPackageJson) {
+    // The lockfile is only copied when the project has one: a COPY of a file
+    // that is not there fails the build.
+    const lockfile = hasLockfile ? lockfileOf(projectDir) : undefined
+    lines.push(lockfile ? `COPY package.json ${lockfile} ./` : "COPY package.json ./")
+  }
+  lines.push(`RUN ${installCommandOf(stack, hasLockfile)}`)
+  lines.push("COPY . .")
+  if (stack.buildCommand) lines.push(`RUN ${stack.buildCommand}`)
+  lines.push(`EXPOSE ${stack.port}`)
+  lines.push(`CMD ${stack.startCommand}`)
+  return `${lines.join("\n")}\n`
+}
+
+/** The record of a preview, in the state directory of the machine. */
+export type PreviewRecord = {
+  project: string
+  kind: RouteKind
+  container: string
+  image: string
+  /** The port of the preview server on the machine. */
+  port: number
+  /** The hostname of the preview. */
+  host: string
+  updatedAt: number
+}
+
+/** The folder of the records of the previews. */
+export function previewRecordsDir(stateDir: string): string {
+  return join(stateDir, "previews")
+}
+
+/** The file of the record of a preview. */
+export function previewRecordPath(stateDir: string, project: string, kind: RouteKind): string {
+  return join(previewRecordsDir(stateDir), `${project}-${kind}.json`)
+}
+
+/** The record of a preview, when there is one. */
+export function readPreviewRecord(
+  stateDir: string,
+  project: string,
+  kind: RouteKind,
+): PreviewRecord | undefined {
+  try {
+    const path = previewRecordPath(stateDir, project, kind)
+    if (!existsSync(path)) return undefined
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"))
+    if (typeof parsed !== "object" || parsed === null) return undefined
+    const value = parsed as Record<string, unknown>
+    if (typeof value.container !== "string" || typeof value.image !== "string") return undefined
+    const port = typeof value.port === "number" ? value.port : Number(value.port)
+    if (!Number.isInteger(port)) return undefined
+    return {
+      project: typeof value.project === "string" ? value.project : project,
+      kind: value.kind === "development" ? "development" : "production",
+      container: value.container,
+      image: value.image,
+      port,
+      host: typeof value.host === "string" ? value.host : "",
+      updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : 0,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** Write the record of a preview. */
+export function writePreviewRecord(stateDir: string, record: PreviewRecord): void {
+  mkdirSync(previewRecordsDir(stateDir), { recursive: true })
+  writeFileSync(previewRecordPath(stateDir, record.project, record.kind), JSON.stringify(record, null, 2) + "\n")
+}
+
+/** Forget the record of a preview. */
+export function removePreviewRecord(stateDir: string, project: string, kind: RouteKind): void {
+  try {
+    rmSync(previewRecordPath(stateDir, project, kind), { force: true })
+  } catch {
+    // The record is gone or was never there.
+  }
+}
+
+/** The result of a preview that was built. */
+export type PreviewResult = {
+  ok: boolean
+  /** The hostname of the preview. */
+  host?: string
+  /** The URL of the preview. */
+  url?: string
+  /** The port of the preview server on the machine. */
+  port?: number
+  /** The container that serves the preview. */
+  container?: string
+  /** The reason the preview is not there, when it is not. */
+  reason?: string
+  /** The output of the container, when the preview did not become ready. */
+  output?: string
+}
+
+/**
+ * The preview of a project.
+ *
+ * The development preview serves the worktree of the task, the production
+ * preview serves the checkout of the machine. Both are builds; the code
+ * behind them is the only difference.
+ */
+export type PreviewContext = {
+  /** The name of the project, as it appears in the hostname. */
+  project: string
+  /** The local domain of the machine. */
+  domain: string
+  /** The domain of the development previews. */
+  devDomain: string
+  /** The hostname of the development preview. */
+  host: string
+  /** The URL of the development preview. */
+  url: string
+  /** The stack of the project, with what the project says about itself. */
+  stack: PreviewStack
+  /** The state directory of the machine. */
+  stateDir: string
+  /** The certificate of the machine. */
+  caPath: string
+}
+
+/**
+ * The preview of a project.
+ *
+ * Without a local domain there is no preview: the machine has to be set up
+ * before a project can be served under its own hostname.
+ */
+export function previewContextFor(options: {
+  /** The checkout of the project. */
+  projectDir: string
+  /** The worktree of the task. The stack is detected in it. */
+  worktreeDir?: string
+  /** What the project says about its own preview. */
+  override?: PreviewConfig
+  /** The settings of the machine. */
+  setup?: SetupConfig
+  /** The state directory of the machine. */
+  stateDir?: string
+}): PreviewContext | undefined {
+  const setup = options.setup ?? loadMachineSetup()
+  if (!setup.domain) return undefined
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const project = projectNameOf(options.projectDir)
+  const devDomain = devDomainOf(setup.domain, setup.devDomain)
+  const host = `${project}.${devDomain}`
+  const stack = stackWithOverride(
+    detectStack(options.worktreeDir ?? options.projectDir),
+    options.override,
+  )
+  return {
+    project,
+    domain: setup.domain,
+    devDomain,
+    host,
+    url: `https://${host}/`,
+    stack,
+    stateDir,
+    caPath: join(stateDir, CA_DIR, "ca.crt"),
+  }
+}
+
+/**
+ * The variables of the preview, for the test command and for the checks.
+ *
+ * The certificate of the machine is in three of them, so that Node, OpenSSL
+ * and curl trust the preview without a warning.
+ */
+export function previewEnv(preview: PreviewContext | undefined): Record<string, string> {
+  if (!preview) return {}
+  const certificate = preview.caPath
+  return {
+    FLOW_DEV_URL: preview.url,
+    FLOW_DEV_HOST: preview.host,
+    FLOW_PROXY_CA: certificate,
+    NODE_EXTRA_CA_CERTS: certificate,
+    SSL_CERT_FILE: certificate,
+    CURL_CA_BUNDLE: certificate,
+  }
+}
+
+/**
+ * Build a project in a container and serve it.
+ *
+ * The preview is registered only when it answers: the plugin waits for the
+ * readiness path and only then writes the route. A preview that does not
+ * become ready comes back with the output of its container, and it never
+ * blocks the flow that asked for it.
+ */
+export async function startPreview(options: {
+  /** The folder of the project that is built. */
+  projectDir: string
+  /** The name of the project, as it appears in the hostname. */
+  project: string
+  kind: RouteKind
+  stack: PreviewStack
+  /** The local domain of the machine. */
+  domain: string
+  /** The domain of the development previews. */
+  devDomain: string
+  /** The state directory of the machine. */
+  stateDir?: string
+  runner?: CommandRunner
+  /** The ports that are already taken on the machine. */
+  taken?: Set<number>
+  /** The port of the preview server on the machine. It is chosen when it is not given. */
+  port?: number
+  /** The milliseconds the build may take. */
+  buildTimeoutMs?: number
+}): Promise<PreviewResult> {
+  const runner = options.runner ?? runShell
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const { project, kind, stack } = options
+  const host = kind === "development" ? `${project}.${options.devDomain}` : `${project}.${options.domain}`
+  const container = containerNameOf(project, kind)
+  const stamp = Date.now()
+  const image = imageNameOf(project, kind, stamp)
+
+  const port =
+    options.port ?? (await findFreePort(preferredPortOf(project, kind), options.taken ?? new Set<number>()))
+  const context = await prepareContext(options.projectDir, project, stack)
+  if (!context.ok) {
+    return { ok: false, reason: context.reason }
+  }
+
+  const build = await runner(
+    `docker build --tag ${shellQuote(image)} --file ${shellQuote(context.dockerfile)} ${shellQuote(context.directory)}`,
+    { cwd: options.projectDir, timeoutMs: options.buildTimeoutMs ?? BUILD_TIMEOUT_MS },
+  )
+  if (!build.ok) {
+    removeContext(context)
+    return {
+      ok: false,
+      reason: `The image of the preview could not be built.`,
+      output: build.output,
+    }
+  }
+
+  // The container of the previous preview of this project goes first: the
+  // production preview is replaced by the next flow, and its old container
+  // is removed with it.
+  const previous = readPreviewRecord(stateDir, project, kind)
+  await runner(`docker rm --force ${shellQuote(container)}`, { timeoutMs: 120_000 })
+
+  const created = await runner(
+    [
+      "docker create",
+      `--name ${shellQuote(container)}`,
+      `--publish 127.0.0.1:${port}:${stack.port}`,
+      `--env PORT=${stack.port}`,
+      "--env HOST=0.0.0.0",
+      shellQuote(image),
+    ].join(" "),
+    { timeoutMs: 120_000 },
+  )
+  if (!created.ok) {
+    removeContext(context)
+    return {
+      ok: false,
+      reason: "The container of the preview could not be created.",
+      output: created.output,
+    }
+  }
+
+  const started = await runner(`docker start ${shellQuote(container)}`, { timeoutMs: 120_000 })
+  if (!started.ok) {
+    const output = await containerOutput(runner, container)
+    removeContext(context)
+    return {
+      ok: false,
+      reason: "The container of the preview did not start.",
+      output: [started.output, output].filter((line) => line.length > 0).join("\n"),
+    }
+  }
+  removeContext(context)
+
+  const ready = await waitForReady(port, stack.readyPath, stack.timeoutMs)
+  if (!ready.ok) {
+    const output = await containerOutput(runner, container)
+    await runner(`docker rm --force ${shellQuote(container)}`, { timeoutMs: 120_000 })
+    return {
+      ok: false,
+      reason: `The preview did not answer on ${stack.readyPath} within ${Math.round(stack.timeoutMs / 1000)} seconds.`,
+      output,
+    }
+  }
+
+  registerRoute(stateDir, project, kind, port)
+  writePreviewRecord(stateDir, {
+    project,
+    kind,
+    container,
+    image,
+    port,
+    host,
+    updatedAt: Date.now(),
+  })
+
+  // The image of the previous preview of this project goes with it: the
+  // machine keeps the images of the previews that run, not of the ones that
+  // were replaced.
+  if (previous?.image && previous.image !== image) {
+    await runner(`docker image rm ${shellQuote(previous.image)}`, { timeoutMs: 120_000 })
+  }
+
+  return {
+    ok: true,
+    host,
+    url: `https://${host}/`,
+    port,
+    container,
+  }
+}
+
+/** The output of the container of a preview. */
+export async function containerOutput(runner: CommandRunner, container: string): Promise<string> {
+  const logs = await runner(`docker logs --tail 200 ${shellQuote(container)}`, { timeoutMs: 60_000 })
+  return logs.output.trim()
+}
+
+/**
+ * Wait until the readiness path of the preview answers.
+ *
+ * The preview is registered only when it answers, so that a route never
+ * points at a server that is not there.
+ */
+export async function waitForReady(
+  port: number,
+  readyPath: string,
+  timeoutMs: number,
+): Promise<{ ok: boolean; detail?: string }> {
+  const deadline = Date.now() + timeoutMs
+  const url = `http://127.0.0.1:${port}${readyPath.startsWith("/") ? readyPath : `/${readyPath}`}`
+  let detail = "The preview did not answer."
+  while (Date.now() < deadline) {
+    try {
+      const answer = await fetch(url, { signal: AbortSignal.timeout(5_000) })
+      if (answer.status < 500) return { ok: true }
+      detail = `The readiness path answered with the status ${answer.status}.`
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1_000))
+  }
+  return { ok: false, detail }
+}
+
+/** Register the route of a preview. */
+export function registerRoute(stateDir: string, project: string, kind: RouteKind, port: number): void {
+  const path = routesPath(stateDir)
+  const registry = loadRoutes(path)
+  saveRoutes(path, upsertRoute(registry, { project, kind, port, updatedAt: Date.now() }))
+}
+
+/**
+ * Remove the preview of a project.
+ *
+ * The container and the image go, and the route of the preview is removed
+ * with them, so that the proxy does not forward to a server that is gone.
+ */
+export async function stopPreview(options: {
+  project: string
+  kind: RouteKind
+  stateDir?: string
+  runner?: CommandRunner
+}): Promise<void> {
+  const runner = options.runner ?? runShell
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const record = readPreviewRecord(stateDir, options.project, options.kind)
+  const container = record?.container ?? containerNameOf(options.project, options.kind)
+  await runner(`docker rm --force ${shellQuote(container)}`, { timeoutMs: 120_000 })
+  if (record?.image) {
+    await runner(`docker image rm ${shellQuote(record.image)}`, { timeoutMs: 120_000 })
+  }
+  removePreviewRecord(stateDir, options.project, options.kind)
+  const path = routesPath(stateDir)
+  const registry = loadRoutes(path)
+  if (findRoute(registry, options.project, options.kind)) {
+    saveRoutes(path, removeRoute(registry, options.project, options.kind))
+  }
+}
+
+/**
+ * The folder of the build of the image of a preview.
+ *
+ * The project is copied into it without the folders that never belong in an
+ * image, so that the dependencies of the machine never replace the ones of
+ * the image. The project that has its own Dockerfile is built in its own
+ * folder, with its own rules.
+ */
+async function prepareContext(
+  projectDir: string,
+  project: string,
+  stack: PreviewStack,
+): Promise<
+  | { ok: true; directory: string; dockerfile: string; temporary: boolean }
+  | { ok: false; reason: string }
+> {
+  const own = ["Dockerfile", "Dockerfile.dev", "dockerfile"].find((name) =>
+    existsSync(join(projectDir, name)),
+  )
+  if (own) {
+    return {
+      ok: true,
+      directory: projectDir,
+      dockerfile: join(projectDir, own),
+      temporary: false,
+    }
+  }
+  const directory = mkdtempSync(join(tmpdir(), `flow-preview-${project}-`))
+  try {
+    cpSync(projectDir, directory, {
+      recursive: true,
+      filter: (source) => !IGNORED_IN_IMAGE.has(basename(source)),
+    })
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true })
+    return {
+      ok: false,
+      reason: `The files of the project could not be copied for the image: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const dockerfile = join(directory, "Dockerfile")
+  writeFileSync(
+    dockerfile,
+    generateDockerfile({
+      stack,
+      hasLockfile: existsSync(join(projectDir, lockfileOf(projectDir) ?? "")),
+      hasPackageJson: existsSync(join(projectDir, "package.json")),
+      project,
+      projectDir,
+    }),
+  )
+  if (stack.id === "astro" || stack.id === "static") {
+    const server = join(PLUGIN_DIR, "templates", "preview", "serve.mjs")
+    if (existsSync(server)) {
+      cpSync(server, join(directory, "serve.mjs"))
+    }
+  }
+  return { ok: true, directory, dockerfile, temporary: true }
+}
+
+/** Remove the folder of the build, when the plugin made it. */
+function removeContext(context: { directory: string; temporary: boolean }): void {
+  if (!context.temporary) return
+  rmSync(context.directory, { recursive: true, force: true })
+}
