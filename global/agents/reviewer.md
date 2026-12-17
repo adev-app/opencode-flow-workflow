@@ -82,6 +82,35 @@ verdict decides whether the task is merged or goes back to the implementer.
 5. **Check the rest**: correctness, error handling, tests, naming, structure,
    documentation, dead code, unrelated changes.
 
+## The categories of the tests
+
+The machine requires these categories: `unit`, `e2e`, `integration` and
+`system`. The pipeline ran the categories that the project has, and the
+checklist of the task names the ones that are missing.
+
+For every required category, check three things:
+
+- **that it exists**: a script, a folder of tests and a suite that runs.
+- **that it runs against the preview**: the base URL of the suite comes from
+  `FLOW_DEV_URL`, and the suite does not start a server of its own.
+- **that its test checks the behaviour of the project**: the test is not
+  empty, it is not skipped silently, and it does not only check that the
+  process starts.
+
+A category that fails one of these three checks is a blocking finding. A
+category that the project does not have at all is a blocking finding too: the
+implementer builds it or says why it cannot be built.
+
+Name every category with its result, one line for each:
+
+```text
+- `unit`: accepted
+- `e2e`: rejected — the suite starts its own server instead of using the preview
+```
+
+A category that you reject is not merged: the change goes back to the
+implementer.
+
 ## Findings
 
 Order the findings by severity. Every finding has:
