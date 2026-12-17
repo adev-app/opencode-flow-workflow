@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -7,7 +7,7 @@ import { FLOW_STATE_DIR, asRecord, loadMachineSetup, packageManagerOf, readJsonF
 import { findRoute, loadRoutes, removeRoute, routesPath, saveRoutes, upsertRoute } from "./routes.ts"
 import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
 import { CA_DIR, devDomainOf } from "./setup.ts"
-import type { PreviewConfig, RouteKind, SetupConfig } from "./types.ts"
+import type { PreviewConfig, RouteKind, SetupConfig, CommandResult } from "./types.ts"
 
 /**
  * The runtime of the previews.
@@ -310,9 +310,33 @@ export function projectNameOf(projectDir: string): string {
   return name || "project"
 }
 
+/**
+ * The folder of the images of the previews.
+ *
+ * Every image of a preview lives in it, so that the images of the machine
+ * that belong to something else are never touched.
+ */
+export const PREVIEW_IMAGE_PREFIX = "flow-preview/"
+
 /** The image of the preview of a project. */
 export function imageNameOf(project: string, kind: RouteKind, stamp: number): string {
-  return `flow-preview/${project}-${kind}:${stamp}`
+  return `${PREVIEW_IMAGE_PREFIX}${project}-${kind}:${stamp}`
+}
+
+/**
+ * The stamp of the image of a preview.
+ *
+ * Every build gets a tag of its own, so that the image of the previous
+ * preview is never overwritten by the image of the next one. The stamp grows
+ * with the clock and never goes back: two builds in the same millisecond get
+ * two tags, and not one.
+ */
+let lastStamp = 0
+
+function nextStamp(): number {
+  const now = Date.now()
+  lastStamp = now > lastStamp ? now : lastStamp + 1
+  return lastStamp
 }
 
 /** The container of the preview of a project. */
@@ -460,18 +484,49 @@ export function readPreviewRecord(
   project: string,
   kind: RouteKind,
 ): PreviewRecord | undefined {
+  return readPreviewRecordFile(previewRecordPath(stateDir, project, kind))
+}
+
+/**
+ * The project and the kind of a record, from the name of its file.
+ *
+ * The name of the file is the name of the preview, so that a record without
+ * a project or without a kind is still the record of a preview.
+ */
+function previewRecordName(path: string): { project: string; kind: RouteKind } | undefined {
+  const name = basename(path)
+  const stem = name.endsWith(".json") ? name.slice(0, -".json".length) : ""
+  if (stem.endsWith("-production")) {
+    return { project: stem.slice(0, -"-production".length), kind: "production" }
+  }
+  if (stem.endsWith("-development")) {
+    return { project: stem.slice(0, -"-development".length), kind: "development" }
+  }
+  return undefined
+}
+
+/**
+ * The record of a preview, from the file it lives in.
+ *
+ * A file that is broken is read as if there was no record at all: a preview
+ * that cannot be read is a preview that the machine does not know.
+ */
+function readPreviewRecordFile(path: string): PreviewRecord | undefined {
   try {
-    const path = previewRecordPath(stateDir, project, kind)
     if (!existsSync(path)) return undefined
+    const fallback = previewRecordName(path)
+    if (!fallback) return undefined
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"))
     if (typeof parsed !== "object" || parsed === null) return undefined
     const value = parsed as Record<string, unknown>
     if (typeof value.container !== "string" || typeof value.image !== "string") return undefined
     const port = typeof value.port === "number" ? value.port : Number(value.port)
     if (!Number.isInteger(port)) return undefined
+    const kind =
+      value.kind === "development" || value.kind === "production" ? value.kind : fallback.kind
     return {
-      project: typeof value.project === "string" ? value.project : project,
-      kind: value.kind === "development" ? "development" : "production",
+      project: typeof value.project === "string" ? value.project : fallback.project,
+      kind,
       container: value.container,
       image: value.image,
       port,
@@ -480,6 +535,135 @@ export function readPreviewRecord(
     }
   } catch {
     return undefined
+  }
+}
+
+/**
+ * The records of every preview of the machine.
+ *
+ * The records are the truth about the images of the previews: an image that
+ * no record names is an image that no preview uses any more.
+ */
+export function listPreviewRecords(stateDir: string): PreviewRecord[] {
+  const directory = previewRecordsDir(stateDir)
+  let entries: string[]
+  try {
+    entries = readdirSync(directory)
+  } catch {
+    // The machine has no preview yet.
+    return []
+  }
+  const records: PreviewRecord[] = []
+  for (const entry of entries.sort()) {
+    if (!entry.endsWith(".json")) continue
+    const record = readPreviewRecordFile(join(directory, entry))
+    if (record) records.push(record)
+  }
+  return records
+}
+
+/** The images that the previews of the machine use. */
+export function previewImagesInUse(stateDir: string): Set<string> {
+  const images = new Set<string>()
+  for (const record of listPreviewRecords(stateDir)) images.add(record.image)
+  return images
+}
+
+/**
+ * The images of the previews that are on the machine.
+ *
+ * Only the images of the previews are of interest here: the other images of
+ * the machine belong to the human and are never touched.
+ */
+export async function listPreviewImages(runner: CommandRunner): Promise<string[]> {
+  const answer = await runDocker(
+    runner,
+    `docker images --format ${shellQuote("{{.Repository}}:{{.Tag}}")}`,
+    60_000,
+  )
+  if (!answer.ok) return []
+  const images: string[] = []
+  for (const line of answer.output.split("\n")) {
+    const image = line.trim()
+    if (!image.startsWith(PREVIEW_IMAGE_PREFIX)) continue
+    // An image without a tag is the rest of an image whose tag is gone. It
+    // has no name to remove it by.
+    if (image.endsWith(":<none>")) continue
+    images.push(image)
+  }
+  return images
+}
+
+/**
+ * The image of a preview goes with the preview.
+ *
+ * The image is not removed when another preview uses it: two previews may
+ * share an image, and the image of one of them may not go away with it.
+ */
+export async function removePreviewImage(options: {
+  runner: CommandRunner
+  stateDir: string
+  /** The image of the preview. */
+  image: string
+  /** The preview that holds the image. */
+  preview: { project: string; kind: RouteKind }
+}): Promise<boolean> {
+  const { runner, stateDir, image, preview } = options
+  const usedByAnother = listPreviewRecords(stateDir).some(
+    (record) =>
+      record.image === image && !(record.project === preview.project && record.kind === preview.kind),
+  )
+  if (usedByAnother) return false
+  const answer = await runDocker(runner, `docker image rm ${shellQuote(image)}`)
+  return answer.ok
+}
+
+/**
+ * Remove the images of the previews that no preview uses any more.
+ *
+ * A build that fails, a preview that never becomes ready and a preview that
+ * was replaced leave images behind. The images that no record names any more
+ * go away with the build that found them, so that the disk of the machine
+ * does not fill up over the weeks.
+ *
+ * The images of the other things of the machine are never touched.
+ */
+export async function removeUnusedPreviewImages(options: {
+  stateDir?: string
+  runner?: CommandRunner
+}): Promise<string[]> {
+  const runner = options.runner ?? runShell
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const inUse = previewImagesInUse(stateDir)
+  const removed: string[] = []
+  for (const image of await listPreviewImages(runner)) {
+    if (inUse.has(image)) continue
+    const answer = await runDocker(runner, `docker image rm ${shellQuote(image)}`)
+    if (answer.ok) removed.push(image)
+  }
+  return removed
+}
+
+/**
+ * Run a command of Docker, and report the failure when it throws.
+ *
+ * The cleanup of the images never breaks the preview that asked for it: an
+ * image that stays on the machine is removed by the next build.
+ */
+async function runDocker(
+  runner: CommandRunner,
+  command: string,
+  timeoutMs = 120_000,
+): Promise<CommandResult> {
+  try {
+    return await runner(command, { timeoutMs })
+  } catch (error) {
+    return {
+      ok: false,
+      exitCode: null,
+      output: error instanceof Error ? error.message : String(error),
+      timedOut: false,
+    }
   }
 }
 
@@ -648,7 +832,7 @@ export async function startPreview(options: {
   const stack = stackWithOverride(detectStack(options.projectDir), options.override)
   const host = kind === "development" ? `${project}.${options.devDomain}` : `${project}.${options.domain}`
   const container = containerNameOf(project, kind)
-  const stamp = Date.now()
+  const stamp = nextStamp()
   const image = imageNameOf(project, kind, stamp)
 
   const port =
@@ -677,81 +861,94 @@ export async function startPreview(options: {
   const previous = readPreviewRecord(stateDir, project, kind)
   await runner(`docker rm --force ${shellQuote(container)}`, { timeoutMs: 120_000 })
 
-  const created = await runner(
-    [
-      "docker create",
-      `--name ${shellQuote(container)}`,
-      `--publish 127.0.0.1:${port}:${stack.port}`,
-      `--env PORT=${stack.port}`,
-      "--env HOST=0.0.0.0",
-      shellQuote(image),
-    ].join(" "),
-    { timeoutMs: 120_000 },
-  )
-  if (!created.ok) {
-    removeContext(context)
-    return {
-      ok: false,
-      reason: "The container of the preview could not be created.",
-      output: created.output,
-    }
-  }
-
-  const started = await runner(`docker start ${shellQuote(container)}`, { timeoutMs: 120_000 })
-  if (!started.ok) {
-    const output = await containerOutput(runner, container)
-    removeContext(context)
-    return {
-      ok: false,
-      reason: "The container of the preview did not start.",
-      output: [started.output, output].filter((line) => line.length > 0).join("\n"),
-    }
-  }
-  removeContext(context)
-
-  const ready = await waitForReady(port, stack.readyPath, stack.timeoutMs)
-  if (!ready.ok) {
-    const output = await containerOutput(runner, container)
-    await runner(`docker rm --force ${shellQuote(container)}`, { timeoutMs: 120_000 })
-    return {
-      ok: false,
-      reason:
-        ready.status !== undefined
-          ? `The preview answered with the status ${ready.status} on ${stack.readyPath}. A preview counts as ready only when the readiness path answers with a status from 200 to 399.`
-          : [
-              `The preview did not answer on ${stack.readyPath} within ${Math.round(stack.timeoutMs / 1000)} seconds.`,
-              ready.detail ?? "",
-            ]
-              .filter((line) => line.length > 0)
-              .join(" "),
-      output,
-    }
-  }
-
-  registerRoute(stateDir, project, kind, port)
-  writePreviewRecord(stateDir, {
-    project,
-    kind,
-    container,
-    image,
-    port,
-    host,
-    updatedAt: Date.now(),
-  })
-
-  // The image of the previous preview of this project goes with it: the
-  // machine keeps the images of the previews that run, not of the ones that
-  // were replaced.
+  // The image of the previous preview goes with its container. The image
+  // comes from the record of the preview and not from a guess about its
+  // name: every build of a preview gets a tag of its own.
   if (previous?.image && previous.image !== image) {
-    await runner(`docker image rm ${shellQuote(previous.image)}`, { timeoutMs: 120_000 })
+    await removePreviewImage({
+      runner,
+      stateDir,
+      image: previous.image,
+      preview: { project, kind },
+    })
   }
 
-  return {
-    ok: true,
-    host,
-    url: `https://${host}/`,
-    port,
-    container,
+  try {
+    const created = await runner(
+      [
+        "docker create",
+        `--name ${shellQuote(container)}`,
+        `--publish 127.0.0.1:${port}:${stack.port}`,
+        `--env PORT=${stack.port}`,
+        "--env HOST=0.0.0.0",
+        shellQuote(image),
+      ].join(" "),
+      { timeoutMs: 120_000 },
+    )
+    if (!created.ok) {
+      removeContext(context)
+      return {
+        ok: false,
+        reason: "The container of the preview could not be created.",
+        output: created.output,
+      }
+    }
+
+    const started = await runner(`docker start ${shellQuote(container)}`, { timeoutMs: 120_000 })
+    if (!started.ok) {
+      const output = await containerOutput(runner, container)
+      removeContext(context)
+      return {
+        ok: false,
+        reason: "The container of the preview did not start.",
+        output: [started.output, output].filter((line) => line.length > 0).join("\n"),
+      }
+    }
+    removeContext(context)
+
+    const ready = await waitForReady(port, stack.readyPath, stack.timeoutMs)
+    if (!ready.ok) {
+      const output = await containerOutput(runner, container)
+      await runner(`docker rm --force ${shellQuote(container)}`, { timeoutMs: 120_000 })
+      return {
+        ok: false,
+        reason:
+          ready.status !== undefined
+            ? `The preview answered with the status ${ready.status} on ${stack.readyPath}. A preview counts as ready only when the readiness path answers with a status from 200 to 399.`
+            : [
+                `The preview did not answer on ${stack.readyPath} within ${Math.round(stack.timeoutMs / 1000)} seconds.`,
+                ready.detail ?? "",
+              ]
+                .filter((line) => line.length > 0)
+                .join(" "),
+        output,
+      }
+    }
+
+    registerRoute(stateDir, project, kind, port)
+    writePreviewRecord(stateDir, {
+      project,
+      kind,
+      container,
+      image,
+      port,
+      host,
+      updatedAt: Date.now(),
+    })
+
+    return {
+      ok: true,
+      host,
+      url: `https://${host}/`,
+      port,
+      container,
+    }
+  } finally {
+    // The images of the previews that no preview uses any more go away with
+    // the build that found them: a build that failed and a preview that never
+    // became ready leave images behind, and the disk of the machine does not
+    // fill up over the weeks.
+    await removeUnusedPreviewImages({ stateDir, runner })
   }
 }
 
@@ -804,6 +1001,8 @@ export function registerRoute(stateDir: string, project: string, kind: RouteKind
  *
  * The container and the image go, and the route of the preview is removed
  * with them, so that the proxy does not forward to a server that is gone.
+ * The image goes with the preview, unless another preview of the machine
+ * still uses it.
  */
 export async function stopPreview(options: {
   project: string
@@ -817,7 +1016,12 @@ export async function stopPreview(options: {
   const container = record?.container ?? containerNameOf(options.project, options.kind)
   await runner(`docker rm --force ${shellQuote(container)}`, { timeoutMs: 120_000 })
   if (record?.image) {
-    await runner(`docker image rm ${shellQuote(record.image)}`, { timeoutMs: 120_000 })
+    await removePreviewImage({
+      runner,
+      stateDir,
+      image: record.image,
+      preview: { project: options.project, kind: options.kind },
+    })
   }
   removePreviewRecord(stateDir, options.project, options.kind)
   const path = routesPath(stateDir)

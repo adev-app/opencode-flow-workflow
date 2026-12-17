@@ -377,6 +377,12 @@ curl -o flow-local-ca.crt http://ca.local.test/ca.crt
 The page works over plain HTTP and over HTTPS, because a browser has to be
 able to read it before it trusts the certificate.
 
+The host `ca.<domain>` is the only host of the proxy that is open: it asks
+for no password, and it serves nothing but the certificate and its
+instructions. A browser that does not trust the certificate of the machine
+yet cannot answer a password prompt, and it has to be able to download the
+certificate before it trusts it. The page says so.
+
 ### Docker
 
 Docker is detected, it is never installed behind the back of the human.
@@ -420,6 +426,30 @@ docker start flow-preview-my-app-production
   the route. A preview that answers with 404 or with an error is not ready,
   and the report names the status and the output of its container. A preview
   that does not become ready never blocks the flow.
+
+### The images of the previews
+
+Every build of a preview gets an image of its own, with a tag of its own:
+`flow-preview/<project>-<kind>:<stamp>`. The images of the previews do not
+stay behind on the machine.
+
+- **The image of the previous preview goes with it.** When the runtime builds
+  a new image for a project and a kind, it removes the image of the previous
+  preview of that project and that kind. The image comes from the record of
+  the preview, in `previews/<project>-<kind>.json` of the state directory,
+  and not from a guess about its name. The container of the previous preview
+  goes with it, in the same build.
+- **The image of a preview goes with the preview.** When a preview goes away
+  (the end of a flow, the replacement by a new one), its image goes with it.
+  The image stays when another preview of the machine still uses it.
+- **The images that no preview uses any more are removed with the next
+  build.** A build that fails, a preview that never becomes ready and a
+  preview that was replaced leave images behind. The images that no record
+  names any more are removed when the next preview is built, so that the disk
+  of the machine does not fill up over the weeks.
+
+The images of the other things of the machine are never touched: only the
+images of the folder `flow-preview/` are of interest here.
 
 ### The detection per build
 
@@ -581,6 +611,13 @@ When a password is configured, every host of the proxy asks for it with Basic
 Auth. The password comes from `setup.proxyPassword` of the machine or from
 the environment variable `FLOW_PROXY_PASSWORD`, never from a repository. The
 auth is off when there is no password.
+
+The host `ca.<domain>` is the one exception: it is open and asks for no
+password, because a browser that does not trust the certificate of the
+machine yet cannot answer a password prompt. The password of the proxy
+protects the previews and the web UI of OpenCode, and not the certificate of
+the machine. Every other host keeps its protection, and a wrong password
+still gets the answer that a password is needed.
 
 ### The web UI of OpenCode
 

@@ -654,6 +654,7 @@ export function caPage(domain: string): string {
 <p>The previews of this machine are served with the certificate of the machine, so that a browser of the machine trusts them without a warning. The previews live under <code>&lt;project&gt;.${escapeHtml(domain)}</code> and <code>&lt;project&gt;.dev.${escapeHtml(domain)}</code>.</p>
 <p>Install the certificate of the machine on every device and in every browser that opens a preview. The file is the same everywhere: <code>flow-local-ca.crt</code>.</p>
 <p><a href="${CA_CERTIFICATE_PATH}" download="flow-local-ca.crt">Download the certificate of the machine</a></p>
+<p>The download needs no password. This host is the only one that is open, so that a browser that does not trust the certificate of the machine yet can get it before it trusts it. The previews and the web UI of OpenCode keep their password.</p>
 ${sections}
 </main>
 </body>
@@ -729,16 +730,21 @@ export function createRequestHandler(
 ): (request: IncomingMessage, response: ServerResponse) => void {
   return (request, response) => {
     const host = normalizeHost(request.headers.host)
+    // The host of the certificate is open. A browser that does not trust the
+    // certificate of the machine yet cannot answer a password prompt, and it
+    // has to be able to download the certificate before it trusts it. The
+    // password of the proxy protects the previews and the web UI of
+    // OpenCode, and not the certificate of the machine.
+    if (host === `ca.${options.domain}`) {
+      serveCaPage(request, response, options)
+      return
+    }
     if (!isAuthorized(request, options.password)) {
       response.writeHead(401, {
         "WWW-Authenticate": 'Basic realm="flow"',
         "Content-Type": "text/plain; charset=utf-8",
       })
       response.end("The proxy of the machine asks for a password.\n")
-      return
-    }
-    if (host === `ca.${options.domain}`) {
-      serveCaPage(request, response, options)
       return
     }
     // The web UI of OpenCode is a route of the proxy and not a preview. It
@@ -837,6 +843,14 @@ export function createUpgradeHandler(
 ): (request: IncomingMessage, socket: Duplex, head: Buffer) => void {
   return (request, socket, head) => {
     const host = normalizeHost(request.headers.host)
+    // The host of the certificate serves nothing but the certificate and its
+    // instructions. It has no upgrade, and it is never a way into a
+    // preview.
+    if (host === `ca.${options.domain}`) {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+      socket.destroy()
+      return
+    }
     const webUi = options.webUi
     if (webUi && host === webUi.host) {
       if (!isAuthorizedAs(request, webUi.user, webUi.password)) {
