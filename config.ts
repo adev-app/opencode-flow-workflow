@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import type { FlowConfig, SetupConfig } from "./types.ts"
+import type { FlowConfig, SetupConfig, TestCommand } from "./types.ts"
 
 export const GLOBAL_CONFIG_DIR = join(homedir(), ".config", "opencode")
 
@@ -61,16 +61,55 @@ export function readJsonFile(path: string): unknown {
   }
 }
 
+/**
+ * The named test commands of a configuration.
+ *
+ * Every entry needs a name and a command. An entry without one is dropped:
+ * a test command that does not exist would fail the flow with a message that
+ * nobody can act on.
+ */
+export function parseTestCategories(value: unknown): TestCommand[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: TestCommand[] = []
+  for (const entry of value) {
+    const record = asRecord(entry)
+    const name = typeof record.name === "string" ? record.name.trim() : ""
+    const command = typeof record.command === "string" ? record.command.trim() : ""
+    if (!name || !command) continue
+    out.push({ name, command })
+  }
+  return out
+}
+
+/**
+ * The categories of the tests of a project.
+ *
+ * The named test commands of the configuration win. A project with only one
+ * test command runs it as the category `unit`, so that a configuration that
+ * was written before the categories keeps working.
+ */
+export function testCategoriesOf(config: FlowConfig, command?: string): TestCommand[] {
+  const categories = config.test.categories ?? []
+  if (categories.length > 0) return categories
+  const single = command ?? config.test.command
+  return single ? [{ name: "unit", command: single }] : []
+}
+
 /** Merge the project file over the global file, field by field. */
 export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
   if (!override || typeof override !== "object") return base
   const over = asRecord(override)
   const test = asRecord(over.test)
+  const categories = parseTestCategories(test.categories)
   const out: FlowConfig = {
     ...base,
     test: {
       ...base.test,
       ...test,
+      // The command and the categories come from the outside: they are
+      // checked before they are used.
+      ...(typeof test.command === "string" ? { command: test.command } : { command: base.test.command }),
+      categories: categories ?? base.test.categories,
       env: { ...base.test.env, ...asStringRecord(test.env) },
     },
     checks: Array.isArray(over.checks) ? (over.checks as FlowConfig["checks"]) : base.checks,

@@ -72,6 +72,9 @@ function flowStatusText(flow: FlowRecord): string {
   if (flow.worktreeDir) lines.push(`Worktree: ${flow.worktreeDir}`)
   if (flow.branch) lines.push(`Branch: ${flow.branch}`)
   if (flow.testCommand) lines.push(`Test command: ${flow.testCommand}`)
+  if (flow.testCategories && flow.testCategories.length > 0) {
+    lines.push(`Test categories: ${flow.testCategories.map((category) => category.name).join(", ")}`)
+  }
   if (flow.previewUrl) lines.push(`Development preview: ${flow.previewUrl}`)
   if (flow.productionUrl) lines.push(`Production preview: ${flow.productionUrl}`)
   if (flow.error) lines.push(`Last error: ${flow.error}`)
@@ -219,6 +222,9 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         if (report.skipped.length > 0) lines.push(`Kept as they are: ${report.skipped.join(", ")}`)
         for (const note of report.notes) lines.push(`Note: ${note}`)
         lines.push(`Test command: ${report.info.testCommand ?? "not found, the flow will ask"}`)
+        lines.push(
+          `Test categories: ${report.info.testCategories.map((category) => category.name).join(", ") || "none"}`,
+        )
         lines.push(`Checks: ${report.info.checks.map((check) => check.name).join(", ")}`)
         return { content: lines.join("\n") }
       },

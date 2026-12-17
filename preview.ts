@@ -26,8 +26,8 @@ const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 /**
  * The folders that never belong in the image of a preview.
  *
- * The folders of the build stay: a build that writes into a folder that it
- * does not create itself needs it. The build writes over them anyway.
+ * They hold the dependencies of the machine and the caches of the tools,
+ * never the code of the project.
  */
 const IGNORED_IN_IMAGE = new Set([
   "node_modules",
@@ -40,12 +40,33 @@ const IGNORED_IN_IMAGE = new Set([
   "coverage",
 ])
 
+/**
+ * The folders that a build writes into.
+ *
+ * They never come from the host: a stale build of the host would be served
+ * instead of the build of the image. A build that writes into a folder that
+ * it does not create itself finds the folder empty, because the image
+ * creates it before the build runs.
+ */
+export const BUILD_OUTPUT_FOLDERS = ["dist", "build", "out"]
+
 /** The stacks the plugin knows. */
 export type PreviewStackId = "next" | "vite" | "nuxt" | "astro" | "static" | "node"
 
 /** Is the name of a stack one the plugin knows? */
 export function isStackId(value: string): value is PreviewStackId {
   return (["next", "vite", "nuxt", "astro", "static", "node"] as string[]).includes(value)
+}
+
+/**
+ * Is the stack a framework that the project names, and not a guess?
+ *
+ * The scaffolding writes only these into the configuration of a project: a
+ * guess would keep the preview of a project that starts empty on the wrong
+ * stack, and the stack of a preview is detected when its image is built.
+ */
+export function isFrameworkStack(stack: PreviewStackId): boolean {
+  return stack === "next" || stack === "vite" || stack === "nuxt" || stack === "astro"
 }
 
 /** How a project is built and served. */
@@ -376,7 +397,13 @@ export function generateDockerfile(options: {
   }
   lines.push(`RUN ${installCommandOf(stack, hasLockfile)}`)
   lines.push("COPY . .")
-  if (stack.buildCommand) lines.push(`RUN ${stack.buildCommand}`)
+  if (stack.buildCommand) {
+    // The build writes into folders that it does not always create itself.
+    // They are there, empty, before it runs: the build never inherits a
+    // build output of the host.
+    lines.push(`RUN mkdir -p ${BUILD_OUTPUT_FOLDERS.join(" ")}`)
+    lines.push(`RUN ${stack.buildCommand}`)
+  }
   lines.push(`EXPOSE ${stack.port}`)
   lines.push(`CMD ${stack.startCommand}`)
   return `${lines.join("\n")}\n`
@@ -484,8 +511,8 @@ export type PreviewContext = {
   host: string
   /** The URL of the development preview. */
   url: string
-  /** The stack of the project, with what the project says about itself. */
-  stack: PreviewStack
+  /** What the project says about its own preview. */
+  override: PreviewConfig
   /** The state directory of the machine. */
   stateDir: string
   /** The certificate of the machine. */
@@ -497,12 +524,14 @@ export type PreviewContext = {
  *
  * Without a local domain there is no preview: the machine has to be set up
  * before a project can be served under its own hostname.
+ *
+ * The context carries no stack: the stack of a preview is detected when its
+ * image is built, from the folder that is built. The URL of the preview does
+ * not depend on the stack.
  */
 export function previewContextFor(options: {
   /** The checkout of the project. */
   projectDir: string
-  /** The worktree of the task. The stack is detected in it. */
-  worktreeDir?: string
   /** What the project says about its own preview. */
   override?: PreviewConfig
   /** The settings of the machine. */
@@ -516,17 +545,13 @@ export function previewContextFor(options: {
   const project = projectNameOf(options.projectDir)
   const devDomain = devDomainOf(setup.domain, setup.devDomain)
   const host = `${project}.${devDomain}`
-  const stack = stackWithOverride(
-    detectStack(options.worktreeDir ?? options.projectDir),
-    options.override,
-  )
   return {
     project,
     domain: setup.domain,
     devDomain,
     host,
     url: `https://${host}/`,
-    stack,
+    override: options.override ?? {},
     stateDir,
     caPath: join(stateDir, CA_DIR, "ca.crt"),
   }
@@ -554,18 +579,24 @@ export function previewEnv(preview: PreviewContext | undefined): Record<string, 
 /**
  * Build a project in a container and serve it.
  *
+ * The stack of the preview is detected here, from the folder that is built:
+ * the development preview from the worktree of the task, the production
+ * preview from the checkout of the machine. A project that starts empty is
+ * therefore detected from the code that the implementer has written.
+ *
  * The preview is registered only when it answers: the plugin waits for the
  * readiness path and only then writes the route. A preview that does not
  * become ready comes back with the output of its container, and it never
  * blocks the flow that asked for it.
  */
 export async function startPreview(options: {
-  /** The folder of the project that is built. */
+  /** The folder of the project that is built. The stack is detected in it. */
   projectDir: string
   /** The name of the project, as it appears in the hostname. */
   project: string
   kind: RouteKind
-  stack: PreviewStack
+  /** What the project says about its own preview. */
+  override?: PreviewConfig
   /** The local domain of the machine. */
   domain: string
   /** The domain of the development previews. */
@@ -582,7 +613,8 @@ export async function startPreview(options: {
 }): Promise<PreviewResult> {
   const runner = options.runner ?? runShell
   const stateDir = options.stateDir ?? FLOW_STATE_DIR
-  const { project, kind, stack } = options
+  const { project, kind } = options
+  const stack = stackWithOverride(detectStack(options.projectDir), options.override)
   const host = kind === "development" ? `${project}.${options.devDomain}` : `${project}.${options.domain}`
   const container = containerNameOf(project, kind)
   const stamp = Date.now()
@@ -652,7 +684,15 @@ export async function startPreview(options: {
     await runner(`docker rm --force ${shellQuote(container)}`, { timeoutMs: 120_000 })
     return {
       ok: false,
-      reason: `The preview did not answer on ${stack.readyPath} within ${Math.round(stack.timeoutMs / 1000)} seconds.`,
+      reason:
+        ready.status !== undefined
+          ? `The preview answered with the status ${ready.status} on ${stack.readyPath}. A preview counts as ready only when the readiness path answers with a status from 200 to 399.`
+          : [
+              `The preview did not answer on ${stack.readyPath} within ${Math.round(stack.timeoutMs / 1000)} seconds.`,
+              ready.detail ?? "",
+            ]
+              .filter((line) => line.length > 0)
+              .join(" "),
       output,
     }
   }
@@ -694,27 +734,31 @@ export async function containerOutput(runner: CommandRunner, container: string):
  * Wait until the readiness path of the preview answers.
  *
  * The preview is registered only when it answers, so that a route never
- * points at a server that is not there.
+ * points at a server that is not there. A preview counts as ready only with
+ * a status from 200 to 399: a preview that answers with 404 or with an error
+ * serves nothing, and it is not ready.
  */
 export async function waitForReady(
   port: number,
   readyPath: string,
   timeoutMs: number,
-): Promise<{ ok: boolean; detail?: string }> {
+): Promise<{ ok: boolean; status?: number; detail?: string }> {
   const deadline = Date.now() + timeoutMs
   const url = `http://127.0.0.1:${port}${readyPath.startsWith("/") ? readyPath : `/${readyPath}`}`
   let detail = "The preview did not answer."
+  let status: number | undefined
   while (Date.now() < deadline) {
     try {
       const answer = await fetch(url, { signal: AbortSignal.timeout(5_000) })
-      if (answer.status < 500) return { ok: true }
-      detail = `The readiness path answered with the status ${answer.status}.`
+      status = answer.status
+      if (answer.status >= 200 && answer.status < 400) return { ok: true, status: answer.status }
+      detail = `the readiness path answered with the status ${answer.status}.`
     } catch (error) {
       detail = error instanceof Error ? error.message : String(error)
     }
     await new Promise((resolve) => setTimeout(resolve, 1_000))
   }
-  return { ok: false, detail }
+  return { ok: false, ...(status !== undefined ? { status } : {}), detail }
 }
 
 /** Register the route of a preview. */
@@ -757,8 +801,9 @@ export async function stopPreview(options: {
  *
  * The project is copied into it without the folders that never belong in an
  * image, so that the dependencies of the machine never replace the ones of
- * the image. The project that has its own Dockerfile is built in its own
- * folder, with its own rules.
+ * the image. The build output of the host never comes along either: a stale
+ * build would be served instead of the build of the image. The project that
+ * has its own Dockerfile is built in its own folder, with its own rules.
  */
 async function prepareContext(
   projectDir: string,
@@ -780,10 +825,16 @@ async function prepareContext(
     }
   }
   const directory = mkdtempSync(join(tmpdir(), `flow-preview-${project}-`))
+  // A project without a build has no build output: its folders are the
+  // project itself, and they stay.
+  const outputs = stack.buildCommand ? BUILD_OUTPUT_FOLDERS : []
   try {
     cpSync(projectDir, directory, {
       recursive: true,
-      filter: (source) => !IGNORED_IN_IMAGE.has(basename(source)),
+      filter: (source) => {
+        const name = basename(source)
+        return !IGNORED_IN_IMAGE.has(name) && !outputs.includes(name)
+      },
     })
   } catch (error) {
     rmSync(directory, { recursive: true, force: true })

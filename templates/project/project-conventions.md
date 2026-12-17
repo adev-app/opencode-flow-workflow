@@ -26,14 +26,14 @@ local truth.
 {{COMMANDS}}
 ```
 
-The flow runs the test command first and then the checks from
-`.opencode/flow.json`. All of them are blocking. A change that does not pass
-them is not merged.
+The flow runs the tests of the project in their categories first and then the
+checks from `.opencode/flow.json`. All of them are blocking. A change that
+does not pass them is not merged.
 
 ## The preview of this project
 
 The pipeline builds this project in a container and serves it under its own
-hostname. The test command and the checks run with these variables in the
+hostname. The tests and the checks run with these variables in the
 environment:
 
 - `FLOW_DEV_URL` — the URL of the preview of the worktree

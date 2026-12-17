@@ -9,7 +9,7 @@ User ──chat──► orchestrator ──flow_start──► plugin "flow"
                                               │
    worktree (flow/<slug>) ◄────────────────────┤
    implementer session   ◄────────────────────┤
-   test command          ──fail──► the same implementer session
+   test categories       ──fail──► the same implementer session
    project checks        ──fail──► the same implementer session
    reviewer session      ──changes──► the same implementer session
                         ──approved──► merge into the base branch
@@ -54,7 +54,7 @@ bash install.sh --wizard
 
 ```text
 The local domain of the machine (for example local.test): local.test
-The IP of the local DNS server that resolves the domain (for example 127.0.0.1): 127.0.0.1
+The wizard found the DNS server 10.10.10.11 in the resolver of the machine. Is it the right one? [y/N]: y
 The folder that holds the projects of the machine (for example /home/you/projects): /home/you/projects
 The port of the HTTPS proxy (for example 443) [443]:
 The port of the HTTP proxy (for example 80) [80]:
@@ -62,10 +62,14 @@ The password of the proxy (an empty answer means no password):
 ```
 
 Every answer is checked before it is used, and an answer that is not
-accepted is asked again with the reason. The answers go into
-`~/.config/opencode/flow.json` under `setup`, merged field by field: a key
-that is already there is never overwritten, and a setup that runs a second
-time with the same answers changes nothing.
+accepted is asked again with the reason. The wizard proposes the DNS server
+that it found in the resolver of the machine, but it never writes a value
+that the human did not confirm: an empty answer changes nothing, and only a
+confirmation or another address is stored.
+
+The answers go into `~/.config/opencode/flow.json` under `setup`, merged
+field by field: a key that is already there is never overwritten, and a setup
+that runs a second time with the same answers changes nothing.
 
 The wizard also creates the certificate authority of the machine, puts its
 certificate into the trust store of the machine (when the root user may do
@@ -80,11 +84,28 @@ of the machine gets its own hostname:
 | --- | --- |
 | `https://my-app.local.test` | the production preview of `my-app` |
 | `https://my-app.dev.local.test` | the development preview of `my-app` |
-| `https://ca.local.test` | the certificate of the machine, for the download |
+| `https://ca.local.test` | the page that says how to install the certificate of the machine |
 
 The TLS comes from the certificate authority of the machine, so a browser of
 the machine trusts the previews without a warning. The routes live in the
 state directory of the machine, outside of every repository.
+
+### The page of the certificate
+
+The host `ca.<domain>` shows how to install the certificate of the machine
+on every device and in every browser: the iPhone and the iPad, Android,
+Linux, Windows, macOS, Chrome, Firefox, Safari and Edge. The instructions
+are plain text, with the commands in code blocks, and nothing of the
+outside is on the page.
+
+The certificate itself stays at the direct path `ca.<domain>/ca.crt`:
+
+```bash
+curl -o flow-local-ca.crt http://ca.local.test/ca.crt
+```
+
+The page works over plain HTTP and over HTTPS, because a browser has to be
+able to read it before it trusts the certificate.
 
 ### The preview runtime
 
@@ -97,9 +118,14 @@ The plugin builds a project in a container and serves the build:
 - the server of the container listens on a port of the machine that the
   proxy forwards to
 
-The stack is detected from the project (Next.js, Vite, Nuxt, Astro, a static
-build, a Node server) and the project may say how it is built in
-`.opencode/flow.json`:
+The stack is detected when the image is built, from the folder that is
+built: the development preview from the worktree of the task, the production
+preview from the checkout of the machine. A project that starts empty is
+therefore detected from the code that the implementer has written: a project
+with a start script is a Node server, and not a static build.
+
+The stack is one of Next.js, Vite, Nuxt, Astro, a static build or a Node
+server, and the project may say how it is built in `.opencode/flow.json`:
 
 ```jsonc
 "preview": {
@@ -112,10 +138,16 @@ build, a Node server) and the project may say how it is built in
 }
 ```
 
+The build context never carries a build output of the host: the folders a
+build writes into (`dist`, `build`, `out`) are created empty in the image
+before the build runs. A stale build of the host is never served instead of
+the build of the image.
+
 A preview is registered only when it is ready: the plugin waits until the
-readiness path answers and only then writes the route. A preview that does
-not become ready is reported with the output of its container, and it never
-blocks the flow.
+readiness path answers with a status from 200 to 399 and only then writes the
+route. A preview that answers with 404 or with an error is not ready, and the
+report names the status and the output of its container. A preview that does
+not become ready never blocks the flow.
 
 The development preview and its container go when the flow ends. The
 production preview stays and is replaced by the next flow of the project,
@@ -123,9 +155,32 @@ with its old container removed.
 
 ### The tests of a project
 
+The tests of a project run in their categories: unit, e2e, integration and
+system. The configuration of the project holds the named test commands:
+
+```jsonc
+"test": {
+  "command": "npm test",
+  "categories": [
+    { "name": "unit", "command": "npm run test:unit" },
+    { "name": "e2e", "command": "npm run test:e2e" }
+  ]
+}
+```
+
+Every category runs, in the order of the configuration, and every category
+blocks the flow. The report of the flow names every category with its result,
+and the fix loop gets the output of the category that failed.
+
+The scaffolding detects the scripts `test:unit`, `test:e2e`,
+`test:integration` and `test:system` of the project and writes them into the
+configuration. A project without those scripts keeps its whole test command
+as the category `unit`, so a configuration that only has a `test.command`
+keeps working.
+
 The pipeline builds the worktree, starts the development preview and runs
-the test command of the project against it. The test command and the checks
-of `.opencode/flow.json` run with these variables in the environment:
+the categories of the tests against it. The categories and the checks of
+`.opencode/flow.json` run with these variables in the environment:
 
 | Variable | What it is |
 | --- | --- |

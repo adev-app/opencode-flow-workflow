@@ -151,13 +151,13 @@ You may not touch the application code.
 
 | You may | You may not |
 | --- | --- |
-| `.opencode/flow.json` — the test command, the checks, the limits | the source of the application, under `src/`, `app/`, `packages/` or similar |
+| `.opencode/flow.json` — the categories of the tests, the checks, the limits | the source of the application, under `src/`, `app/`, `packages/` or similar |
 | `.opencode/skills/project-conventions/SKILL.md` | the tests of the application |
 | `AGENTS.md` | the components, the routes, the configuration of the product |
 | the documentation under `docs/` | anything the implementer is working on |
 | the scripts of the project under `scripts/` | the lockfile of the project |
 
-Typical fixes that are yours: the test command is wrong, a check names a
+Typical fixes that are yours: the categories of the tests are wrong, a check names a
 script that does not exist, the conventions describe a stack that changed, the
 `AGENTS.md` misses a command, the design gate needs a new rule, a tool the
 project needs is missing.
@@ -166,7 +166,7 @@ project needs is missing.
 
 The shell is yours for the work on the project:
 
-- the commands of the project: the test command, the linter, the type check,
+- the commands of the project: the categories of the tests, the linter, the type check,
   the design gate, the build
 - the package manager: install the dependencies, add a tool the project needs
 - the CLI of the design system: `npx shadcn@latest add <name>`

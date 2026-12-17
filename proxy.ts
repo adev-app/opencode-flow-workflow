@@ -281,6 +281,270 @@ export function proxyRequest(
   request.pipe(upstream)
 }
 
+/**
+ * The path of the certificate of the machine, under `ca.<domain>`.
+ *
+ * The certificate stays at a direct path, so that a browser can download it
+ * before it trusts it.
+ */
+export const CA_CERTIFICATE_PATH = "/ca.crt"
+
+/** One step of the instructions of the page of the certificate authority. */
+type CaStep = {
+  /** The text of the step. */
+  text: string
+  /** The command of the step, when it has one. */
+  command?: string
+}
+
+/** The instructions of the page, for every device and every browser. */
+const CA_INSTRUCTIONS: { title: string; steps: CaStep[] }[] = [
+  {
+    title: "iPhone and iPad",
+    steps: [
+      {
+        text: "Download the certificate of the machine with the link above.",
+      },
+      {
+        text: "Open the file on the device and install the profile when the device asks for it.",
+      },
+      {
+        text: "Open Settings, then General, then VPN and Device Management, and trust the profile of the certificate.",
+      },
+      {
+        text: "Open Settings, then General, then About, then Certificate Trust Settings, and turn the trust of the certificate of the machine on.",
+      },
+      {
+        text: "Open the preview again in Safari.",
+      },
+    ],
+  },
+  {
+    title: "Android",
+    steps: [
+      {
+        text: "Download the certificate of the machine with the link above and move the file to the folder Downloads of the device.",
+      },
+      {
+        text: "Open Settings, then Security, then Encryption and credentials, then Install a certificate, then CA certificate.",
+      },
+      {
+        text: "Choose the file flow-local-ca.crt and confirm it with the pin of the device.",
+      },
+      {
+        text: "Some devices ask for a screen lock before they install the certificate.",
+      },
+    ],
+  },
+  {
+    title: "Linux",
+    steps: [
+      {
+        text: "Download the certificate of the machine with the link above, and give it to the trust store of the system:",
+        command:
+          "sudo cp flow-local-ca.crt /usr/local/share/ca-certificates/flow-local-ca.crt\nsudo update-ca-certificates",
+      },
+      {
+        text: "Firefox and Chromium keep their own store on Linux. Give the certificate to it as well:",
+        command:
+          'certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n "Flow local CA" -i flow-local-ca.crt',
+      },
+    ],
+  },
+  {
+    title: "Windows",
+    steps: [
+      {
+        text: "Download the certificate of the machine with the link above and open the file.",
+      },
+      {
+        text: "Choose Install Certificate, then Local Machine (the administrator asks for the password) or Current User.",
+      },
+      {
+        text: "Choose Place all certificates in the following store, then Trusted Root Certification Authorities.",
+      },
+      {
+        text: "Choose Finish, then start the browser again.",
+      },
+    ],
+  },
+  {
+    title: "macOS",
+    steps: [
+      {
+        text: "Download the certificate of the machine with the link above and open the Keychain Access.",
+      },
+      {
+        text: "Choose the keychain System, then drag the file into the keychain.",
+      },
+      {
+        text: "The command does the same thing:",
+        command:
+          "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain flow-local-ca.crt",
+      },
+      {
+        text: "Double click the certificate in the keychain, turn Always Trust on, and start the browsers again.",
+      },
+    ],
+  },
+  {
+    title: "Chrome",
+    steps: [
+      {
+        text: "Download the certificate of the machine with the link above.",
+      },
+      {
+        text: "Open chrome://settings/security and choose Manage certificates.",
+      },
+      {
+        text: "Choose the tab Authorities, then Import, and select the file flow-local-ca.crt.",
+      },
+      {
+        text: "Turn Trust this certificate for identifying websites on, choose OK, and start Chrome again.",
+      },
+      {
+        text: "On macOS and on Windows, Chrome uses the store of the system when it is there: the steps of macOS or of Windows are enough.",
+      },
+    ],
+  },
+  {
+    title: "Firefox",
+    steps: [
+      {
+        text: "Download the certificate of the machine with the link above.",
+      },
+      {
+        text: "Open Settings, then Privacy and Security, and scroll to Certificates.",
+      },
+      {
+        text: "Choose View Certificates, then the tab Authorities, then Import, and select the file flow-local-ca.crt.",
+      },
+      {
+        text: "Turn Trust this CA to identify websites on, choose OK, and start Firefox again.",
+      },
+    ],
+  },
+  {
+    title: "Safari",
+    steps: [
+      {
+        text: "Safari on macOS uses the keychain of the system: the steps of macOS are enough.",
+      },
+      {
+        text: "Safari on the iPhone and the iPad uses the profile of the device: the steps of the iPhone and the iPad are enough.",
+      },
+      {
+        text: "Start Safari again after the certificate is trusted.",
+      },
+    ],
+  },
+  {
+    title: "Edge",
+    steps: [
+      {
+        text: "Download the certificate of the machine with the link above.",
+      },
+      {
+        text: "Open edge://settings/privacy, choose Security, then Manage certificates.",
+      },
+      {
+        text: "Choose the tab Authorities, then Import, and select the file flow-local-ca.crt.",
+      },
+      {
+        text: "Turn Trust this certificate for identifying websites on, choose OK, and start Edge again.",
+      },
+      {
+        text: "On Windows, Edge uses the store of the system when it is there: the steps of Windows are enough.",
+      },
+    ],
+  },
+]
+
+/**
+ * The page of the certificate authority of the machine.
+ *
+ * It says how to install the certificate on every device and every browser
+ * that opens a preview of the machine. The text is static: nothing of the
+ * outside comes into the page, and the certificate stays at a direct path.
+ */
+export function caPage(domain: string): string {
+  const sections = CA_INSTRUCTIONS.map((section) => {
+    const steps = section.steps
+      .map((step) => {
+        const command = step.command
+          ? `\n<pre><code>${escapeHtml(step.command)}</code></pre>`
+          : ""
+        return `  <li>${escapeHtml(step.text)}${command}</li>`
+      })
+      .join("\n")
+    const download = `<p><a href="${CA_CERTIFICATE_PATH}" download="flow-local-ca.crt">Download the certificate of the machine for ${escapeHtml(section.title)}</a></p>`
+    return `<section>\n<h2>${escapeHtml(section.title)}</h2>\n${download}\n<ol>\n${steps}\n</ol>\n</section>`
+  }).join("\n")
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The certificate of the machine</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 2rem 1rem; line-height: 1.6; color: #1a1a1a; background: #ffffff; }
+  main { max-width: 46rem; margin: 0 auto; }
+  h1 { font-size: 1.6rem; line-height: 1.3; margin: 0 0 1rem; }
+  h2 { font-size: 1.15rem; line-height: 1.3; margin: 2rem 0 0.5rem; }
+  p { margin: 0.5rem 0; }
+  li { margin: 0.5rem 0; }
+  a { color: #005ea8; }
+  a:focus { outline: 3px solid #005ea8; outline-offset: 2px; }
+  pre { background: #f2f2f2; border: 1px solid #d0d0d0; border-radius: 4px; padding: 0.75rem; overflow-x: auto; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.95em; }
+</style>
+</head>
+<body>
+<main>
+<h1>Trust the certificate of the machine</h1>
+<p>The previews of this machine are served with the certificate of the machine, so that a browser of the machine trusts them without a warning. The previews live under <code>&lt;project&gt;.${escapeHtml(domain)}</code> and <code>&lt;project&gt;.dev.${escapeHtml(domain)}</code>.</p>
+<p>Install the certificate of the machine on every device and in every browser that opens a preview. The file is the same everywhere: <code>flow-local-ca.crt</code>.</p>
+<p><a href="${CA_CERTIFICATE_PATH}" download="flow-local-ca.crt">Download the certificate of the machine</a></p>
+${sections}
+</main>
+</body>
+</html>
+`
+}
+
+/**
+ * The page of the certificate authority of the machine.
+ *
+ * The root of the host holds the instructions, and the certificate itself
+ * stays at a direct path, so that a browser can read the page before it
+ * trusts the certificate.
+ */
+export function serveCaPage(
+  request: IncomingMessage,
+  response: ServerResponse,
+  options: ProxyOptions,
+): void {
+  const path = (request.url ?? "/").split("?")[0] ?? "/"
+  if (path === CA_CERTIFICATE_PATH) {
+    serveCaCertificate(request, response, options)
+    return
+  }
+  if (path !== "/" && path !== "") {
+    response.writeHead(404, PAGE_HEADERS)
+    response.end(
+      `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Not found</title>\n</head>\n<body>\n<main>\n<h1>This page does not exist</h1>\n<p>The certificate of the machine is at <code>${CA_CERTIFICATE_PATH}</code>.</p>\n</main>\n</body>\n</html>\n`,
+    )
+    return
+  }
+  response.writeHead(200, PAGE_HEADERS)
+  if (request.method === "HEAD") {
+    response.end()
+    return
+  }
+  response.end(caPage(options.domain))
+}
+
 /** The certificate of the machine, for the browser that downloads it. */
 export function serveCaCertificate(
   request: IncomingMessage,
@@ -326,7 +590,7 @@ export function createRequestHandler(
       return
     }
     if (host === `ca.${options.domain}`) {
-      serveCaCertificate(request, response, options)
+      serveCaPage(request, response, options)
       return
     }
     const registry = loadRoutes(options.routesPath)

@@ -22,7 +22,7 @@ bash install.sh --wizard            # also set the machine up, with questions
 1  worktree        git worktree on the branch flow/<slug>
 2  implementer     a fresh session in the worktree, fresh context
 3  preview         the worktree is built in a container and served
-4  test            the test command of the project, against the preview
+4  test            the categories of the tests of the project, against the preview
 5  fix loop        a failure goes back to the same implementer session
 6  checks          the checks of .opencode/flow.json, blocking
 7  reviewer        a fresh session, the spec, the report, the results
@@ -62,7 +62,7 @@ only. A small task does not have to wait for the rounds of a big one.
 
 | File | Content |
 | --- | --- |
-| `.opencode/flow.json` | The test command and the checks, built from the scripts of the project. It holds the stack of the preview |
+| `.opencode/flow.json` | The categories of the tests and the checks, built from the scripts of the project. It holds the stack of the preview when the project names a framework |
 | `.opencode/skills/project-conventions/SKILL.md` | What is specific to this project |
 | `scripts/check-design.mjs` | The design gate: tokens, palette, radius, `data-slot`, missing components, duplicates |
 | `AGENTS.md` | The instructions of the project, built from the stack and the commands. Only when the project has none |
@@ -98,7 +98,15 @@ the defaults of the code.
 
 ```jsonc
 {
-  "test": { "command": "npm test", "timeoutMs": 600000, "env": {} },
+  "test": {
+    "command": "npm test",
+    "timeoutMs": 600000,
+    "env": {},
+    "categories": [
+      { "name": "unit", "command": "npm run test:unit" },
+      { "name": "e2e", "command": "npm run test:e2e" }
+    ]
+  },
   "checks": [
     { "name": "typecheck", "command": "npm run typecheck" },
     { "name": "lint", "command": "npm run lint -- --max-warnings=0" },
@@ -137,6 +145,15 @@ the defaults of the code.
   of the project (npm, pnpm, yarn, bun, pytest, go, cargo, composer, maven,
   gradle, rspec, mix, make). Without a command the flow escalates and the
   orchestrator asks the human.
+- `test.categories` holds the named test commands of the project: the tests
+  of a project run in their categories, `unit`, `e2e`, `integration` and
+  `system`. Every category runs, in the order of the list, and every category
+  blocks the flow. The categories win over `test.command`, and a project
+  with only a `test.command` runs it as the category `unit`, so a
+  configuration that was written before the categories keeps working. The
+  scaffolding detects the scripts `test:unit`, `test:e2e`, `test:integration`
+  and `test:system` and writes them into the configuration; a project
+  without those scripts keeps its whole test command as the category `unit`.
 - A check with `severity: "warn"` is reported but does not block.
 - `models.implementer` and `models.reviewer` take a `provider/model#variant`.
   Without them the worker sessions inherit the model of the orchestrator
@@ -184,7 +201,18 @@ of the human wins.
 
 ### The local DNS
 
-The wizard asks the DNS server of the machine whether the domain and a host
+The wizard proposes the DNS server that it found in the resolver of the
+machine, and it asks explicitly whether it is the right one:
+
+```text
+The wizard found the DNS server 10.10.10.11 in the resolver of the machine. Is it the right one? [y/N]: y
+```
+
+An empty answer changes nothing: the DNS server of the machine stays as it
+is. Only a confirmation or another address is stored, and a value that the
+human never confirmed is never written into the configuration of the machine.
+
+The wizard then asks the DNS server of the machine whether the domain and a host
 under it resolve to the IP of the machine. When they do not, the report names
 the entry that is missing:
 
@@ -280,12 +308,25 @@ sudo update-ca-certificates
 
 The file of the system that the plugin replaces is kept as a backup.
 
-The certificate is also served over HTTP and HTTPS under `ca.<domain>`, so
-that a browser can download it before it trusts it:
+### The page of the certificate
+
+The host `ca.<domain>` shows the instructions that install the certificate
+of the machine on every device and in every browser: the iPhone and the
+iPad, Android, Linux, Windows, macOS, Chrome, Firefox, Safari and Edge.
+Each of them has its steps and its link to the certificate. The instructions
+are plain text, with the commands in code blocks, and nothing of the outside
+is on the page: the page has one `h1`, a landmark, a language, a viewport
+and a contrast that meets WCAG AA.
+
+The certificate itself stays at a direct path, so that a browser can
+download it before it trusts it:
 
 ```bash
-curl -o flow-local-ca.crt http://ca.local.test/
+curl -o flow-local-ca.crt http://ca.local.test/ca.crt
 ```
+
+The page works over plain HTTP and over HTTPS, because a browser has to be
+able to read it before it trusts the certificate.
 
 ### Docker
 
@@ -326,9 +367,30 @@ docker start flow-preview-my-app-production
   ports of their own, so that two previews of the same project never share
   one.
 - A preview is registered only when it is ready: the plugin waits until the
-  readiness path answers and only then writes the route. A preview that does
-  not become ready is reported with the output of its container, and it never
-  blocks the flow.
+  readiness path answers with a status from 200 to 399 and only then writes
+  the route. A preview that answers with 404 or with an error is not ready,
+  and the report names the status and the output of its container. A preview
+  that does not become ready never blocks the flow.
+
+### The detection per build
+
+The stack of a preview is detected when its image is built, from the folder
+that is built: the development preview from the worktree of the task, the
+production preview from the checkout of the machine. A project that starts
+empty is therefore detected from the code that the implementer has written:
+a project with a start script is a Node server, and not a static build.
+
+The context of the build never carries a build output of the host. The
+folders that a build writes into (`dist`, `build`, `out`) are created empty
+in the image before the build runs, so a build that writes into a folder
+that it does not create itself finds it, and a stale build of the host is
+never served instead of the build of the image. A project without a build
+keeps its folders.
+
+The scaffolding writes the stack of the project into the configuration only
+when the project names a framework (`next`, `vite`, `nuxt`, `astro`). A
+guess would keep the preview of a project that starts empty on the wrong
+stack for ever.
 
 ### The stacks
 
@@ -375,8 +437,8 @@ the old container is removed and the new one takes its place.
 
 ### The environment of the tests
 
-The test command of the project and the checks of `.opencode/flow.json` run
-with the same environment:
+The categories of the tests of the project and the checks of
+`.opencode/flow.json` run with the same environment:
 
 | Variable | What it is |
 | --- | --- |
@@ -392,6 +454,11 @@ preview of the worktree, with the code of the implementer: the preview is
 built again after every round. The certificate of the machine is in the
 environment three times, so that Node, OpenSSL and curl trust the preview
 without a warning.
+
+Every category of the tests runs, in the order of the configuration, and
+every category blocks the flow. The report of the flow names every category
+with its result, and the fix loop gets the output of the category that
+failed.
 
 The implementer and the reviewer get the URL of the preview in their prompt,
 so that the reviewer can look at the change in the browser.
@@ -410,7 +477,7 @@ port of the machine.
 | --- | --- |
 | `<project>.<domain>` | the production preview of the project |
 | `<project>.dev.<domain>` | the development preview of the project |
-| `ca.<domain>` | the certificate of the machine, for the download |
+| `ca.<domain>` | the page that says how to install the certificate of the machine |
 
 - When a privileged port cannot be bound, the proxy takes the fallback port
   and says so, instead of staying silent.

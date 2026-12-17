@@ -75,9 +75,10 @@ cannot ask questions, so you decide, act, and report.
    - any change in the interface → `shadcn-conventions`
 4. **Implement.** Write the code, the tests and the documentation the task
    asks for. Reuse what exists; extend it instead of copying it.
-5. **Verify.** Run the project's test command and the project checks that are
-   fast enough to run locally. The pipeline runs the authoritative versions
-   afterwards, but a failure you can see now is cheaper.
+5. **Verify.** Run the categories of the tests of the project and the project
+   checks that are fast enough to run locally. The pipeline runs the
+   authoritative versions afterwards, but a failure you can see now is
+   cheaper.
 6. **Commit.** One commit per logical change, Conventional Commits style, with
    a body that says why.
 7. **Report.** End your turn with the report format below.

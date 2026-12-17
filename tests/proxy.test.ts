@@ -1,10 +1,12 @@
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from "node:http"
+import type { IncomingMessage, ServerResponse } from "node:http"
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import {
   closeMachineProxy,
+  createRequestHandler,
   ensureMachineProxy,
   machineProxyStatus,
   readProxyState,
@@ -66,6 +68,36 @@ async function startUpstream(name: string): Promise<Upstream> {
 }
 
 type Answer = { status: number; body: string; headers: IncomingHttpHeaders }
+
+/** A request that the handler of the proxy can answer. */
+function fakeRequest(host: string, url = "/"): IncomingMessage {
+  return { headers: { host }, method: "GET", url } as unknown as IncomingMessage
+}
+
+/** A response that keeps what the handler of the proxy writes. */
+function fakeAnswer(): { response: ServerResponse; status: number; body: string } {
+  let status = 0
+  let body = ""
+  const response = {
+    writeHead(code: number) {
+      status = code
+      return response
+    },
+    end(chunk?: string) {
+      if (typeof chunk === "string") body += chunk
+      return response
+    },
+  } as unknown as ServerResponse
+  return {
+    response,
+    get status() {
+      return status
+    },
+    get body() {
+      return body
+    },
+  }
+}
 
 function ask(
   port: number,
@@ -215,12 +247,72 @@ describe("the proxy of the previews", () => {
     expect(withWrongPassword.status).toBe(401)
   })
 
-  it("serves the certificate of the machine", async () => {
+  it("serves the certificate of the machine at a direct path", async () => {
     const { port } = await startProxyFor([], { caCertificate: "-----BEGIN CERTIFICATE-----\nthe ca\n" })
-    const answer = await ask(port, `ca.${DOMAIN}`)
+    const answer = await ask(port, `ca.${DOMAIN}`, { path: "/ca.crt" })
     expect(answer.status).toBe(200)
     expect(answer.body).toContain("BEGIN CERTIFICATE")
     expect(answer.headers["content-type"]).toContain("x-x509-ca-cert")
+  })
+
+  it("shows the instructions of the certificate of the machine", async () => {
+    const { port } = await startProxyFor([])
+    const answer = await ask(port, `ca.${DOMAIN}`)
+    expect(answer.status).toBe(200)
+    expect(answer.headers["content-type"]).toContain("text/html")
+    for (const title of [
+      "iPhone and iPad",
+      "Android",
+      "Linux",
+      "Windows",
+      "macOS",
+      "Chrome",
+      "Firefox",
+      "Safari",
+      "Edge",
+    ]) {
+      expect(answer.body).toContain(`<h2>${title}</h2>`)
+    }
+    expect(answer.body).toContain('href="/ca.crt"')
+    expect(answer.body).toContain("flow-local-ca.crt")
+  })
+
+  it("makes the page of the certificate of the machine accessible", async () => {
+    const { port } = await startProxyFor([])
+    const answer = await ask(port, `ca.${DOMAIN}`)
+    expect(answer.body).toContain('<html lang="en">')
+    expect(answer.body).toContain('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    expect(answer.body).toContain("<main>")
+    // One h1, and the rest of the headings below it.
+    expect(answer.body.match(/<h1>/g)?.length).toBe(1)
+    expect(answer.body).toContain("<h2>")
+    // The commands are in code blocks, and nothing of the outside is on the
+    // page.
+    expect(answer.body).toContain("<pre><code>")
+    expect(answer.body).not.toContain("http://")
+    expect(answer.body).not.toContain("https://")
+  })
+
+  it("serves the same page over plain HTTP and over HTTPS", () => {
+    const options = {
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      httpPort: 0,
+      httpsPort: 0,
+      routesPath: join(mkdtempSync(join(tmpdir(), "flow-ca-")), "routes.json"),
+      caCertPath: "ca.crt",
+      leafCertPath: "leaf.crt",
+      leafKeyPath: "leaf.key",
+    }
+    const overHttp = fakeAnswer()
+    createRequestHandler(options, "http")(fakeRequest(`ca.${DOMAIN}`), overHttp.response)
+    const overHttps = fakeAnswer()
+    createRequestHandler(options, "https")(fakeRequest(`ca.${DOMAIN}`), overHttps.response)
+
+    expect(overHttp.status).toBe(200)
+    expect(overHttps.status).toBe(200)
+    expect(overHttp.body).toBe(overHttps.body)
+    expect(overHttp.body).toContain("<h1>")
   })
 
   it("passes a WebSocket upgrade through", async () => {

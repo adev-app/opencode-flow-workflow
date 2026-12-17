@@ -1,10 +1,19 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { detectStack } from "./preview.ts"
+import { detectStack, isFrameworkStack, type PreviewStackId } from "./preview.ts"
+import type { TestCommand } from "./types.ts"
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const TEMPLATE_DIR = join(PLUGIN_DIR, "templates", "project")
+
+/**
+ * The categories of the tests, in the order they run.
+ *
+ * The scripts of the project name them: `test:unit`, `test:e2e`,
+ * `test:integration` and `test:system`.
+ */
+export const TEST_CATEGORIES = ["unit", "e2e", "integration", "system"] as const
 
 export type ProjectInfo = {
   packageManager: "npm" | "pnpm" | "yarn" | "bun"
@@ -15,9 +24,11 @@ export type ProjectInfo = {
   typescript: boolean
   react: boolean
   testCommand?: string
+  /** The categories of the tests of the project. */
+  testCategories: TestCommand[]
   checks: { name: string; command: string }[]
   /** The stack of the preview of the project, when it could be detected. */
-  stack?: string
+  stack?: PreviewStackId
 }
 
 export type ScaffoldReport = {
@@ -63,6 +74,17 @@ export function detectProject(dir: string): ProjectInfo {
     checks.push({ name: "deps", command: `${packageManager} audit --audit-level=high` })
   }
 
+  // The categories of the tests. A project without them keeps its whole test
+  // command as the category `unit`.
+  const testCommand = scripts.test ? `${packageManager} test` : undefined
+  const testCategories: TestCommand[] = []
+  for (const name of TEST_CATEGORIES) {
+    if (scripts[`test:${name}`]) testCategories.push({ name, command: run(`test:${name}`) })
+  }
+  if (testCategories.length === 0 && testCommand) {
+    testCategories.push({ name: "unit", command: testCommand })
+  }
+
   return {
     packageManager,
     scripts,
@@ -71,7 +93,8 @@ export function detectProject(dir: string): ProjectInfo {
     sourceFolder,
     typescript: existsSync(join(dir, "tsconfig.json")) || Boolean(dependencies.typescript),
     react: Boolean(dependencies.react),
-    testCommand: scripts.test ? `${packageManager} test` : undefined,
+    testCommand,
+    testCategories,
     checks,
     ...(existsSync(join(dir, "package.json")) ? { stack: detectStack(dir).id } : {}),
   }
@@ -86,7 +109,10 @@ function commandsBlock(info: ProjectInfo): string {
   if (info.scripts.typecheck) lines.push(`${pm} run typecheck     # the type check`)
   if (info.scripts.lint) lines.push(`${pm} run lint           # the linter`)
   if (info.scripts["format:check"]) lines.push(`${pm} run format:check # the formatting must not drift`)
-  if (info.scripts.test) lines.push(`${pm} test               # the unit tests`)
+  if (info.scripts.test) lines.push(`${pm} test               # the whole test command`)
+  for (const name of TEST_CATEGORIES) {
+    if (info.scripts[`test:${name}`]) lines.push(`${pm} run test:${name} # the ${name} tests`)
+  }
   if (info.scripts["test:a11y"]) lines.push(`${pm} run test:a11y    # the accessibility of the components`)
   lines.push("node scripts/check-design.mjs # the design gate")
   return lines.join("\n")
@@ -170,10 +196,13 @@ function securityBlock(): string {
 
 function flowBlock(info: ProjectInfo): string {
   const names = info.checks.map((check) => check.name).join(", ")
-  const test = info.testCommand ?? "the test command of the project"
-  return `The pipeline runs the test command (\`${test}\`) and then the checks from \`.opencode/flow.json\` (${names}). Every failure goes back to the implementer until it is fixed or the limit is reached. The checks are blocking: a change that does not pass them is not merged.
+  const categories = info.testCategories
+    .map((category) => `\`${category.command}\` (${category.name})`)
+    .join(", ")
+  const test = categories || (info.testCommand ? `\`${info.testCommand}\`` : "the test command of the project")
+  return `The pipeline runs the tests of this project in their categories (${test}) and then the checks from \`.opencode/flow.json\` (${names}). Every failure goes back to the implementer until it is fixed or the limit is reached. The tests and the checks are blocking: a change that does not pass them is not merged.
 
-The pipeline builds this project in a container and serves it under its own hostname. The test command and the checks run with these variables in the environment:
+The pipeline builds this project in a container and serves it under its own hostname. The tests and the checks run with these variables in the environment:
 
 - \`FLOW_DEV_URL\` — the URL of the preview of the worktree
 - \`FLOW_DEV_HOST\` — the hostname of the preview
@@ -220,7 +249,13 @@ export function scaffoldProject(dir: string, options: { force?: boolean } = {}):
       flowConfigPath,
       JSON.stringify(
         {
-          test: { command: info.testCommand, timeoutMs: 600000 },
+          test: {
+            command: info.testCommand,
+            // The categories of the tests. Every one of them runs, and every
+            // one of them blocks the flow.
+            categories: info.testCategories,
+            timeoutMs: 600000,
+          },
           checks: info.checks,
           limits: { maxFixRounds: 3, maxReviewRounds: 2, stepTimeoutMs: 1800000 },
           worktree: { branchPrefix: "flow/" },
@@ -228,8 +263,8 @@ export function scaffoldProject(dir: string, options: { force?: boolean } = {}):
           merge: { enabled: true, target: "current", cleanupWorktree: true, deleteBranch: true },
           progressUpdates: "milestones",
           // The preview of the project. The keys that are not there are
-          // detected from the project itself.
-          preview: info.stack ? { stack: info.stack } : {},
+          // detected from the project itself, when the image is built.
+          preview: info.stack && isFrameworkStack(info.stack) ? { stack: info.stack } : {},
         },
         null,
         2,

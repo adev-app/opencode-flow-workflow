@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { scaffoldProject } from "../scaffold.ts"
 
-function project(): string {
+function project(scripts?: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "flow-scaffold-"))
   const directory = join(root, "my-app")
   mkdirSync(directory, { recursive: true })
@@ -13,7 +13,7 @@ function project(): string {
     JSON.stringify({
       dependencies: { next: "15.0.0", react: "19.0.0" },
       devDependencies: { typescript: "5.0.0" },
-      scripts: { build: "next build", test: "vitest run" },
+      scripts: scripts ?? { build: "next build", test: "vitest run" },
     }),
   )
   mkdirSync(join(directory, "src"), { recursive: true })
@@ -46,5 +46,74 @@ describe("the scaffolding of a project", () => {
       preview: { stack?: string }
     }
     expect(config.preview.stack).toBe("next")
+  })
+
+  it("writes the categories of the tests of the project", () => {
+    const directory = project({
+      build: "next build",
+      test: "vitest run",
+      "test:unit": "vitest run unit",
+      "test:e2e": "vitest run e2e",
+      "test:integration": "vitest run integration",
+      "test:system": "vitest run system",
+    })
+    scaffoldProject(directory)
+    const config = JSON.parse(readFileSync(join(directory, ".opencode", "flow.json"), "utf8")) as {
+      test: { command?: string; categories?: { name: string; command: string }[] }
+    }
+    expect(config.test.categories).toEqual([
+      { name: "unit", command: "npm run test:unit" },
+      { name: "e2e", command: "npm run test:e2e" },
+      { name: "integration", command: "npm run test:integration" },
+      { name: "system", command: "npm run test:system" },
+    ])
+  })
+
+  it("keeps the whole test command as the category unit", () => {
+    const directory = project()
+    scaffoldProject(directory)
+    const config = JSON.parse(readFileSync(join(directory, ".opencode", "flow.json"), "utf8")) as {
+      test: { command?: string; categories?: { name: string; command: string }[] }
+    }
+    expect(config.test.command).toBe("npm test")
+    expect(config.test.categories).toEqual([{ name: "unit", command: "npm test" }])
+  })
+
+  it("names the categories of the tests in the conventions of the project", () => {
+    const directory = project({
+      build: "next build",
+      test: "vitest run",
+      "test:unit": "vitest run unit",
+      "test:e2e": "vitest run e2e",
+    })
+    scaffoldProject(directory)
+
+    const conventions = readFileSync(
+      join(directory, ".opencode", "skills", "project-conventions", "SKILL.md"),
+      "utf8",
+    )
+    expect(conventions).toContain("categories")
+
+    const agents = readFileSync(join(directory, "AGENTS.md"), "utf8")
+    expect(agents).toContain("npm run test:unit")
+    expect(agents).toContain("npm run test:e2e")
+  })
+
+  it("does not write a stack that the project only guesses", () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-scaffold-"))
+    const projectDir = join(directory, "my-app")
+    mkdirSync(projectDir, { recursive: true })
+    writeFileSync(
+      join(projectDir, "package.json"),
+      JSON.stringify({ scripts: { test: "vitest run" } }),
+    )
+    scaffoldProject(projectDir)
+    const config = JSON.parse(readFileSync(join(projectDir, ".opencode", "flow.json"), "utf8")) as {
+      preview: { stack?: string }
+    }
+    // The stack of a preview is detected when its image is built. A guess
+    // would keep the preview of a project that starts empty on the wrong
+    // stack.
+    expect(config.preview.stack).toBeUndefined()
   })
 })

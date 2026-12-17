@@ -27,6 +27,45 @@ export type CheckConfig = {
 }
 
 /**
+ * One named test command of a project.
+ *
+ * The categories are the tests of the project: `unit`, `e2e`, `integration`
+ * and `system`. Every one of them runs, and every one of them blocks.
+ */
+export type TestCommand = {
+  /** The name of the category, for example `unit`. */
+  name: string
+  /** The command that runs the category. */
+  command: string
+}
+
+/** The result of one category of the tests of a project. */
+export type TestOutcome = {
+  /** The name of the category. */
+  name: string
+  /** The command that ran the category. */
+  command: string
+  ok: boolean
+  /** The output of the command. */
+  output: string
+}
+
+/**
+ * The tests of a project.
+ *
+ * The categories win over the whole test command. A project with only a
+ * `test.command` keeps working: it runs as the category `unit`.
+ */
+export type TestConfig = {
+  /** The whole test command of the project. */
+  command?: string
+  /** The categories of the tests. Every one of them runs and blocks. */
+  categories?: TestCommand[]
+  timeoutMs: number
+  env: Record<string, string>
+}
+
+/**
  * The settings of the machine: the domain, the DNS server, the folder of the
  * projects and the ports of the proxy. They live in the configuration of the
  * machine, never in the repository.
@@ -82,7 +121,7 @@ export type PreviewConfig = {
 }
 
 export type FlowConfig = {
-  test: { command?: string; timeoutMs: number; env: Record<string, string> }
+  test: TestConfig
   checks: CheckConfig[]
   limits: FlowLimits
   worktree: { branchPrefix: string; directory?: string }
@@ -131,6 +170,8 @@ export type FlowRecord = {
   fixRounds: number
   reviewRounds: number
   testCommand?: string
+  /** The categories of the tests of the project. */
+  testCategories?: TestCommand[]
   /** The URL of the development preview of the worktree, when it is there. */
   previewUrl?: string
   /** The URL of the production preview of the project, when it is there. */
