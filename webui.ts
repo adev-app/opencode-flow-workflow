@@ -35,7 +35,13 @@ export const WEB_UI_DEFAULT_PORT = 9999
 export const WEB_SERVER_ENV_PATH = "/etc/opencode/web.env"
 
 /** The keys of the settings of the web UI of OpenCode. */
-export const WEB_UI_KEYS = ["webUiHost", "webUiUser", "webUiPassword"]
+export const WEB_UI_KEYS = [
+  "webUiHost",
+  "webUiUser",
+  "webUiPassword",
+  "webUiAddress",
+  "webUiPort",
+]
 
 /** The key of the password of the web server in that file. */
 export const WEB_SERVER_PASSWORD_KEY = "OPENCODE_PASSWORD"
