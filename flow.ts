@@ -4,6 +4,7 @@ import {
   FLOW_STATE_DIR,
   detectTestCommand,
   parseModelRef,
+  requiredCategoriesOf,
   slugify,
   testCategoriesOf,
 } from "./config.ts"
@@ -46,12 +47,18 @@ import {
   buildReviewResponsePrompt,
   buildReviewerPrompt,
   describeTestResults,
+  parseCategoryVerdicts,
   parseReport,
   parseVerdict,
   MARKER_REPORT,
   MARKER_APPROVED,
   MARKER_CHANGES,
 } from "./protocol.ts"
+import {
+  describeCategoryResults,
+  describeMissingCategories,
+  withTestCategoryCriterion,
+} from "./policy.ts"
 import type { CheckOutcome, Ctx, FlowConfig, FlowRecord, PreviewInfo, TestCommand, TestOutcome } from "./types.ts"
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -411,6 +418,13 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       ? [{ name: "unit", command: flow.spec.testCommand }]
       : testCategoriesOf(config, flow.testCommand)
     flow.testCategories = categories
+    // The policy of the categories is a rule of the machine. A project with
+    // more than the category `unit` gets the criterion of the categories in
+    // its spec: the criterion stands in the prompt of the implementer and on
+    // the checklist of the reviewer.
+    const required = requiredCategoriesOf(config)
+    flow.requiredTestCategories = required
+    flow.spec = withTestCategoryCriterion(flow.spec, categories)
 
     flow.baseBranch = await gitBranch(flow.projectDir)
     flow.baseSha = await gitHeadSha(flow.projectDir)
@@ -471,10 +485,15 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       : undefined
 
     // ------------------------------------------------------- implement, verify
-    let prompt = buildImplementerPrompt(flow, categories, previewInfo)
+    let prompt = buildImplementerPrompt(flow, categories, previewInfo, {
+      requiredCategories: required,
+    })
     let report = ""
     let testOutcomes: TestOutcome[] = []
     let checkOutcomes: CheckOutcome[] = []
+    // The categories of the tests that the reviewer accepted. The summary
+    // names them.
+    let acceptedCategories: string[] = []
 
     for (;;) {
       flow.state = "implementing"
@@ -569,6 +588,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
           checks: checkOutcomes,
           diffStat,
           baseSha: flow.baseSha ?? "HEAD",
+          requiredCategories: required,
           ...(previewInfo ? { preview: previewInfo } : {}),
         }),
         limits.stepTimeoutMs,
@@ -580,16 +600,36 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
           `The reviewer did not return a verdict. Its last message was:\n\n${verdict.findings.slice(0, 4000)}`,
         )
       }
-      if (verdict.approved) {
+      // The reviewer names every category of the tests with its result. A
+      // category that it rejected blocks the merge, even when it approves
+      // the change in the end: the criterion of the categories is a rule of
+      // the machine.
+      const categoryVerdicts = parseCategoryVerdicts(reviewerText)
+      const rejectedCategories = categoryVerdicts.filter((entry) => !entry.accepted)
+      if (verdict.approved && rejectedCategories.length === 0) {
         approved = true
+        acceptedCategories = categoryVerdicts
+          .filter((entry) => entry.accepted)
+          .map((entry) => entry.name)
         flow.state = "merging"
         break
       }
+      const findings =
+        verdict.approved && rejectedCategories.length > 0
+          ? [
+              verdict.findings,
+              "",
+              "The reviewer rejected these categories of the tests, so the change is not merged:",
+              ...rejectedCategories.map(
+                (entry) => `- ${entry.name}${entry.reason ? `: ${entry.reason}` : ""}`,
+              ),
+            ].join("\n")
+          : verdict.findings
 
       flow.reviewRounds++
       if (flow.reviewRounds > limits.maxReviewRounds) {
         throw new Error(
-          `The reviewer requested changes ${flow.reviewRounds} times and the limit of ${limits.maxReviewRounds} is reached.\n\n${verdict.findings}`,
+          `The reviewer requested changes ${flow.reviewRounds} times and the limit of ${limits.maxReviewRounds} is reached.\n\n${findings}`,
         )
       }
       await sendUpdate(
@@ -598,7 +638,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
         config,
         `[flow ${flow.id}] The reviewer requested changes. The findings go back to the implementer (round ${flow.reviewRounds} of ${limits.maxReviewRounds}).`,
       )
-      prompt = buildReviewResponsePrompt(flow, verdict.findings)
+      prompt = buildReviewResponsePrompt(flow, findings)
     }
 
     // ---------------------------------------------------------------- merge
@@ -678,7 +718,11 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       flowSummary(flow),
       "",
       `Commit: ${headSha ?? "unknown"}`,
-      `Tests: ${testOutcomes.length === 0 ? "none configured" : testOutcomes.map((o) => `${o.name}: ${o.ok ? "passed" : "failed"}`).join(", ")}`,
+      `Tests: ${describeCategoryResults(testOutcomes)}`,
+      `Test categories: ${categories.length === 0 ? "none" : categories.map((category) => category.name).join(", ")}`,
+      `Required test categories: ${required.length === 0 ? "none" : required.join(", ")}`,
+      `Required categories that are missing: ${describeMissingCategories(required, categories)}`,
+      `Categories the reviewer accepted: ${acceptedCategories.length === 0 ? "none" : acceptedCategories.join(", ")}`,
       `Checks: ${checkOutcomes.length === 0 ? "none configured" : checkOutcomes.map((o) => `${o.name}: ${o.ok ? "passed" : "failed"}`).join(", ")}`,
       `Review: approved`,
       mergeNote,

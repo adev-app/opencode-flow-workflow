@@ -2,6 +2,9 @@
   "test": {
     "timeoutMs": 600000
   },
+  "setup": {
+    "requiredTestCategories": ["unit", "e2e", "integration", "system"]
+  },
   "checks": [],
   "limits": {
     "maxFixRounds": 3,

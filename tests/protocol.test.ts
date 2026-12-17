@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { buildImplementerPrompt, buildReviewerPrompt, parseVerdict } from "../protocol.ts"
+import {
+  buildImplementerPrompt,
+  buildReviewerPrompt,
+  parseCategoryVerdicts,
+  parseVerdict,
+} from "../protocol.ts"
 import type { FlowRecord } from "../types.ts"
 
 const FLOW: FlowRecord = {
@@ -61,6 +66,23 @@ describe("the prompt of the implementer", () => {
     const prompt = buildImplementerPrompt(FLOW, [{ name: "unit", command: "npm test" }])
     expect(prompt).not.toContain("FLOW_DEV_URL")
   })
+
+  it("names the categories of the machine and what the project has to do with them", () => {
+    const prompt = buildImplementerPrompt(
+      FLOW,
+      [
+        { name: "unit", command: "npm run test:unit" },
+        { name: "e2e", command: "npm run test:e2e" },
+      ],
+      { url: "https://my-app.dev.local.test/", host: "my-app.dev.local.test" },
+      { requiredCategories: ["unit", "e2e", "integration", "system"] },
+    )
+    expect(prompt).toContain("The machine requires these categories: unit, e2e, integration, system")
+    expect(prompt).toContain("This project has these")
+    expect(prompt).toContain("npm run test:e2e")
+    expect(prompt).toContain("A test that starts a server of its own does not test the preview")
+    expect(prompt).toContain("the report says so with the reason")
+  })
 })
 
 describe("the prompt of the reviewer", () => {
@@ -93,5 +115,37 @@ describe("the prompt of the reviewer", () => {
     expect(prompt).toContain("FAIL")
     expect(prompt).toContain("e2e")
     expect(prompt).toContain("the e2e tests fail")
+  })
+
+  it("names the categories that the machine requires and asks for a verdict for each", () => {
+    const prompt = buildReviewerPrompt(FLOW, {
+      report: "the report",
+      tests: [],
+      checks: [],
+      diffStat: "the diff",
+      baseSha: "abc123",
+      requiredCategories: ["unit", "e2e"],
+    })
+    expect(prompt).toContain("The machine requires these categories: unit, e2e")
+    expect(prompt).toContain("- `unit`: accepted")
+    expect(prompt).toContain("rejected")
+    expect(prompt).toContain("is skipped silently")
+  })
+})
+
+describe("the verdicts of the reviewer about the categories", () => {
+  it("reads the categories that the reviewer accepted and the ones it rejected", () => {
+    const verdicts = parseCategoryVerdicts(
+      ["- `unit`: accepted", "- `e2e`: rejected — the suite starts its own server"].join("\n"),
+    )
+    expect(verdicts).toEqual([
+      { name: "unit", accepted: true },
+      { name: "e2e", accepted: false, reason: "the suite starts its own server" },
+    ])
+  })
+
+  it("reads nothing when the reviewer names no category", () => {
+    expect(parseCategoryVerdicts("The change is good.")).toEqual([])
+    expect(parseCategoryVerdicts("")).toEqual([])
   })
 })
