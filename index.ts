@@ -466,6 +466,9 @@ export function addTools(ctx: Ctx): (editor: any) => void {
             installDocker: values.installDocker === true,
             startDocker: values.startDocker === true,
           },
+          // An answer that is different from the one that is already there is
+          // a change the human asked for. A key is never overwritten silently.
+          overwrite: Object.keys(answers),
         })
         const lines = [formatSetupReport(report)]
         const setup = loadMachineConfig().setup
