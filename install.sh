@@ -5,6 +5,7 @@
 #   bash install.sh /path/to/config # into another configuration directory
 #   bash install.sh --force         # overwrite the existing files
 #   bash install.sh --with-shadcn   # also install the official shadcn skill
+#   bash install.sh --wizard        # also set the machine up, with questions
 #
 # The package is self contained: the global agents, the skills and the
 # templates of the projects all live inside it. Copying this folder to
@@ -17,18 +18,35 @@ HOME_DIR="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
 CONFIG_DIR="${OPENCODE_CONFIG_DIR:-$HOME_DIR/.config/opencode}"
 FORCE=""
 SHADCN="auto"
+WIZARD="no"
 
 for argument in "$@"; do
   case "$argument" in
     --force) FORCE="--force" ;;
     --with-shadcn) SHADCN="yes" ;;
     --without-shadcn) SHADCN="no" ;;
+    --wizard) WIZARD="yes" ;;
     /*) CONFIG_DIR="$argument" ;;
     *) echo "Unknown argument: $argument" >&2; exit 1 ;;
   esac
 done
 
 say() { printf '%s\n' "$*"; }
+
+# Can the node of this machine run a file of TypeScript? Node understands
+# typescript itself since 22.6.
+node_can_run_typescript() {
+  command -v node >/dev/null 2>&1 || return 1
+  if node --experimental-strip-types -e '' >/dev/null 2>&1; then
+    return 0
+  fi
+  local major minor
+  major="$(node -p 'process.versions.node.split(".")[0]')"
+  minor="$(node -p 'process.versions.node.split(".")[1]')"
+  [ "$major" -gt 23 ] && return 0
+  [ "$major" -eq 23 ] && [ "$minor" -ge 6 ] && return 0
+  return 1
+}
 
 say "The flow workflow is installed into $CONFIG_DIR"
 
@@ -181,3 +199,36 @@ say ""
 say "Done. Open a chat in a project and run /task <what should be done>."
 say "The projects are set up on the fly: the first flow_start writes .opencode/flow.json,"
 say "the project conventions, the design gate and the AGENTS.md of the project."
+
+# 7. The guided setup of the machine. It asks for the local domain, the DNS
+#    server and the folder of the projects, and it creates the certificate
+#    authority of the machine. It is never part of the plain installation.
+if [ "$WIZARD" = "yes" ]; then
+  say ""
+  say "The guided setup of the machine:"
+  WIZARD_ENTRY="$CONFIG_DIR/plugins/flow/wizard-cli.ts"
+  if [ ! -f "$WIZARD_ENTRY" ]; then
+    WIZARD_ENTRY="$PACKAGE_DIR/wizard-cli.ts"
+  fi
+  if [ ! -f "$WIZARD_ENTRY" ]; then
+    say "  the guided setup is not there, the plugin was not installed"
+    exit 1
+  fi
+  if command -v bun >/dev/null 2>&1; then
+    bun run "$WIZARD_ENTRY"
+  elif command -v node >/dev/null 2>&1 && node_can_run_typescript; then
+    if node --experimental-strip-types -e '' >/dev/null 2>&1; then
+      node --experimental-strip-types "$WIZARD_ENTRY"
+    else
+      node "$WIZARD_ENTRY"
+    fi
+  elif command -v deno >/dev/null 2>&1; then
+    deno run --allow-read --allow-write --allow-env --allow-run "$WIZARD_ENTRY"
+  else
+    say "  no runtime for the TypeScript of the plugin was found (bun, node 22.6 or newer, deno)."
+    say "  The setup can also be done from OpenCode: ask the orchestrator to set the machine up."
+    say "  The answers are the local domain, the IP of the local DNS server, the folder of the"
+    say "  projects, and optionally the HTTPS and HTTP ports and the password of the proxy."
+    exit 1
+  fi
+fi

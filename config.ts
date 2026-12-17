@@ -5,6 +5,20 @@ import type { FlowConfig } from "./types.ts"
 
 export const GLOBAL_CONFIG_DIR = join(homedir(), ".config", "opencode")
 
+/** The file of the machine. It belongs to the human, never to a repository. */
+export const GLOBAL_CONFIG_PATH = join(GLOBAL_CONFIG_DIR, "flow.json")
+
+/**
+ * The state directory of the machine. The certificate authority and the
+ * registry of the previews live there, outside of every repository.
+ */
+export const STATE_DIR = process.env.XDG_STATE_HOME
+  ? join(process.env.XDG_STATE_HOME, "opencode")
+  : join(homedir(), ".local", "state", "opencode")
+
+/** The state of the flow itself: the certificate authority and the routes. */
+export const FLOW_STATE_DIR = join(STATE_DIR, "flow")
+
 export function defaultConfig(): FlowConfig {
   return {
     test: { command: undefined, timeoutMs: 600_000, env: {} },
@@ -15,10 +29,27 @@ export function defaultConfig(): FlowConfig {
     models: {},
     sessions: { archiveOnFinish: true },
     progressUpdates: "milestones",
+    setup: {},
   }
 }
 
-function readJson(path: string): any {
+/** A value that is an object and not an array, or an empty object. */
+export function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {}
+  return value as Record<string, unknown>
+}
+
+/** A value that is an object of strings, or an empty object. */
+export function asStringRecord(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(asRecord(value))) {
+    if (typeof entry === "string") out[key] = entry
+  }
+  return out
+}
+
+/** The content of a JSON file, or undefined when it is not there or broken. */
+export function readJsonFile(path: string): unknown {
   try {
     if (!existsSync(path)) return undefined
     const raw = readFileSync(path, "utf8")
@@ -30,18 +61,25 @@ function readJson(path: string): any {
 }
 
 /** Merge the project file over the global file, field by field. */
-export function mergeConfig(base: FlowConfig, override: any): FlowConfig {
+export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
   if (!override || typeof override !== "object") return base
+  const over = asRecord(override)
+  const test = asRecord(over.test)
   const out: FlowConfig = {
     ...base,
-    test: { ...base.test, ...(override.test ?? {}), env: { ...base.test.env, ...(override.test?.env ?? {}) } },
-    checks: Array.isArray(override.checks) ? override.checks : base.checks,
-    limits: { ...base.limits, ...(override.limits ?? {}) },
-    worktree: { ...base.worktree, ...(override.worktree ?? {}) },
-    merge: { ...base.merge, ...(override.merge ?? {}) },
-    models: { ...base.models, ...(override.models ?? {}) },
-    sessions: { ...base.sessions, ...(override.sessions ?? {}) },
-    progressUpdates: override.progressUpdates ?? base.progressUpdates,
+    test: {
+      ...base.test,
+      ...test,
+      env: { ...base.test.env, ...asStringRecord(test.env) },
+    },
+    checks: Array.isArray(over.checks) ? (over.checks as FlowConfig["checks"]) : base.checks,
+    limits: { ...base.limits, ...asRecord(over.limits) } as FlowConfig["limits"],
+    worktree: { ...base.worktree, ...asRecord(over.worktree) } as FlowConfig["worktree"],
+    merge: { ...base.merge, ...asRecord(over.merge) } as FlowConfig["merge"],
+    models: { ...base.models, ...asRecord(over.models) } as FlowConfig["models"],
+    sessions: { ...base.sessions, ...asRecord(over.sessions) } as FlowConfig["sessions"],
+    progressUpdates: (over.progressUpdates as FlowConfig["progressUpdates"]) ?? base.progressUpdates,
+    setup: { ...base.setup, ...asRecord(over.setup) } as FlowConfig["setup"],
   }
   return out
 }
@@ -49,13 +87,24 @@ export function mergeConfig(base: FlowConfig, override: any): FlowConfig {
 /** Global defaults from ~/.config/opencode/flow.json, then the project file. */
 export function loadConfig(projectDir: string): FlowConfig {
   let config = defaultConfig()
-  config = mergeConfig(config, readJson(join(GLOBAL_CONFIG_DIR, "flow.json")))
-  config = mergeConfig(config, readJson(join(projectDir, ".opencode", "flow.json")))
+  config = mergeConfig(config, readJsonFile(GLOBAL_CONFIG_PATH))
+  config = mergeConfig(config, readJsonFile(join(projectDir, ".opencode", "flow.json")))
   return config
 }
 
-function readPackageJson(dir: string): any {
-  return readJson(join(dir, "package.json"))
+/**
+ * The settings of the machine alone, without the settings of a project.
+ *
+ * The setup of the machine belongs to the machine: every project of the
+ * machine is served under the same domain, so the proxy reads this file and
+ * not the file of a project.
+ */
+export function loadMachineConfig(): FlowConfig {
+  return mergeConfig(defaultConfig(), readJsonFile(GLOBAL_CONFIG_PATH))
+}
+
+function readPackageJson(dir: string): Record<string, unknown> {
+  return asRecord(readJsonFile(join(dir, "package.json")))
 }
 
 function packageManager(dir: string): "npm" | "pnpm" | "yarn" | "bun" {
@@ -70,8 +119,9 @@ function packageManager(dir: string): "npm" | "pnpm" | "yarn" | "bun" {
  * is found, so the orchestrator can ask the human.
  */
 export function detectTestCommand(projectDir: string): string | undefined {
-  const pkg = readPackageJson(projectDir)
-  if (pkg?.scripts?.test) {
+  const pkg = asRecord(readPackageJson(projectDir))
+  const scripts = asRecord(pkg.scripts)
+  if (scripts.test) {
     const pm = packageManager(projectDir)
     if (pm === "npm") return "npm test"
     if (pm === "pnpm") return "pnpm test"
@@ -113,8 +163,9 @@ export function parseModelRef(
   text: string | undefined,
 ): { providerID: string; id: string; variant?: string } | undefined {
   if (!text) return undefined
-  const [head, variant] = text.split("#")
-  const [providerID, id] = head.split("/")
+  const [head = "", variant] = text.split("#")
+  if (!head) return undefined
+  const [providerID = "", id = ""] = head.split("/")
   if (!providerID || !id) return undefined
   return { providerID, id, ...(variant ? { variant } : {}) }
 }
