@@ -131,6 +131,10 @@ export type FlowRecord = {
   fixRounds: number
   reviewRounds: number
   testCommand?: string
+  /** The URL of the development preview of the worktree, when it is there. */
+  previewUrl?: string
+  /** The URL of the production preview of the project, when it is there. */
+  productionUrl?: string
   history: { at: number; state: FlowState; note: string }[]
   createdAt: number
   updatedAt: number

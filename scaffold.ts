@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { detectStack } from "./preview.ts"
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const TEMPLATE_DIR = join(PLUGIN_DIR, "templates", "project")
@@ -15,6 +16,8 @@ export type ProjectInfo = {
   react: boolean
   testCommand?: string
   checks: { name: string; command: string }[]
+  /** The stack of the preview of the project, when it could be detected. */
+  stack?: string
 }
 
 export type ScaffoldReport = {
@@ -70,6 +73,7 @@ export function detectProject(dir: string): ProjectInfo {
     react: Boolean(dependencies.react),
     testCommand: scripts.test ? `${packageManager} test` : undefined,
     checks,
+    ...(existsSync(join(dir, "package.json")) ? { stack: detectStack(dir).id } : {}),
   }
 }
 
@@ -167,7 +171,16 @@ function securityBlock(): string {
 function flowBlock(info: ProjectInfo): string {
   const names = info.checks.map((check) => check.name).join(", ")
   const test = info.testCommand ?? "the test command of the project"
-  return `The pipeline runs the test command (\`${test}\`) and then the checks from \`.opencode/flow.json\` (${names}). Every failure goes back to the implementer until it is fixed or the limit is reached. The checks are blocking: a change that does not pass them is not merged.`
+  return `The pipeline runs the test command (\`${test}\`) and then the checks from \`.opencode/flow.json\` (${names}). Every failure goes back to the implementer until it is fixed or the limit is reached. The checks are blocking: a change that does not pass them is not merged.
+
+The pipeline builds this project in a container and serves it under its own hostname. The test command and the checks run with these variables in the environment:
+
+- \`FLOW_DEV_URL\` — the URL of the preview of the worktree
+- \`FLOW_DEV_HOST\` — the hostname of the preview
+- \`FLOW_PROXY_CA\` — the certificate of the machine
+- \`NODE_EXTRA_CA_CERTS\`, \`SSL_CERT_FILE\`, \`CURL_CA_BUNDLE\` — the certificate of the machine
+
+The e2e, unit, integration and system tests of this project run against the preview: they use \`FLOW_DEV_URL\` and they trust the certificate of the machine.`
 }
 
 function fill(template: string, values: Record<string, string>): string {
@@ -214,6 +227,9 @@ export function scaffoldProject(dir: string, options: { force?: boolean } = {}):
           sessions: { archiveOnFinish: true },
           merge: { enabled: true, target: "current", cleanupWorktree: true, deleteBranch: true },
           progressUpdates: "milestones",
+          // The preview of the project. The keys that are not there are
+          // detected from the project itself.
+          preview: info.stack ? { stack: info.stack } : {},
         },
         null,
         2,

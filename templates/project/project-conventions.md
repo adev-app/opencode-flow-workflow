@@ -30,6 +30,22 @@ The flow runs the test command first and then the checks from
 `.opencode/flow.json`. All of them are blocking. A change that does not pass
 them is not merged.
 
+## The preview of this project
+
+The pipeline builds this project in a container and serves it under its own
+hostname. The test command and the checks run with these variables in the
+environment:
+
+- `FLOW_DEV_URL` — the URL of the preview of the worktree
+- `FLOW_DEV_HOST` — the hostname of the preview
+- `FLOW_PROXY_CA` — the certificate of the machine
+- `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE` — the certificate of the machine
+
+The e2e, unit, integration and system tests of this project run against the
+preview: they use `FLOW_DEV_URL` and they trust the certificate of the
+machine. A test that needs the application reads the URL of the preview from
+`FLOW_DEV_URL` and never builds a URL of its own.
+
 {{DESIGN}}
 
 ## The gate that catches the rest

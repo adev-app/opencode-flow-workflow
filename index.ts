@@ -72,6 +72,8 @@ function flowStatusText(flow: FlowRecord): string {
   if (flow.worktreeDir) lines.push(`Worktree: ${flow.worktreeDir}`)
   if (flow.branch) lines.push(`Branch: ${flow.branch}`)
   if (flow.testCommand) lines.push(`Test command: ${flow.testCommand}`)
+  if (flow.previewUrl) lines.push(`Development preview: ${flow.previewUrl}`)
+  if (flow.productionUrl) lines.push(`Production preview: ${flow.productionUrl}`)
   if (flow.error) lines.push(`Last error: ${flow.error}`)
   if (flow.history.length > 0) {
     lines.push("History:")
@@ -225,7 +227,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
     editor.add({
       name: "flow_start",
       description:
-        "Start a task through the flow pipeline: it creates a git worktree, runs the implementer, the tests, the project checks and the reviewer, and merges the result when the reviewer approves. Call it only after the human approved the task spec.",
+        "Start a task through the flow pipeline: it creates a git worktree, runs the implementer, the tests, the project checks and the reviewer, and merges the result when the reviewer approves. The worktree is built in a container and served under the hostname of the project, and the tests of the project run against it. Call it only after the human approved the task spec.",
       options: { codemode: false },
       input: {
         type: "object",
@@ -488,7 +490,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
     editor.add({
       name: "flow_preview",
       description:
-        "The routes of the previews of the machine: show them, register the preview server of a project or remove a route. It reports the URL of every route.",
+        "The routes of the previews of the machine: show them, register the preview server of a project or remove a route. It reports the URL of every route and the state of the proxy that really runs.",
       options: { codemode: false },
       input: {
         type: "object",

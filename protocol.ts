@@ -1,4 +1,4 @@
-import type { CheckOutcome, FlowRecord } from "./types.ts"
+import type { CheckOutcome, FlowRecord, PreviewInfo } from "./types.ts"
 
 export const MARKER_REPORT = "<!--FLOW:IMPLEMENTATION_REPORT-->"
 export const MARKER_APPROVED = "<!--FLOW:VERDICT:APPROVED-->"
@@ -9,7 +9,36 @@ function list(items: string[] | undefined, empty: string): string {
   return items.map((item) => `- ${item}`).join("\n")
 }
 
-export function buildImplementerPrompt(flow: FlowRecord, testCommand: string | undefined): string {
+/**
+ * The section that tells a worker where the preview of the project is.
+ *
+ * The variables are the ones the test command of the project runs with, so
+ * that the e2e tests reach the preview and trust its certificate.
+ */
+export function previewBlock(preview: PreviewInfo | undefined): string {
+  if (!preview) return ""
+  return `## The preview of this project
+
+The pipeline builds the worktree in a container and serves it. The preview
+of the worktree is at ${preview.url} (the host is ${preview.host}).
+
+The test command of the project runs with these variables in the environment:
+
+- \`FLOW_DEV_URL\` — the URL of the preview
+- \`FLOW_DEV_HOST\` — the hostname of the preview
+- \`FLOW_PROXY_CA\` — the certificate of the machine
+- \`NODE_EXTRA_CA_CERTS\`, \`SSL_CERT_FILE\`, \`CURL_CA_BUNDLE\` — the certificate of the machine
+
+The e2e, unit, integration and system tests of the project run against the
+preview: they use \`FLOW_DEV_URL\` and they trust the certificate of the
+machine.`
+}
+
+export function buildImplementerPrompt(
+  flow: FlowRecord,
+  testCommand: string | undefined,
+  preview?: PreviewInfo,
+): string {
   const spec = flow.spec
   return `You implement one task. Your working directory is already your isolated git worktree. Do not change directory, do not touch the parent checkout, do not touch other worktrees.
 
@@ -33,7 +62,7 @@ ${list(spec.constraints, "- (none given)")}
 ${list(spec.outOfScope, "- (none given)")}
 
 ${spec.notes ? `## Notes from the orchestrator\n\n${spec.notes}\n` : ""}
-## How to work
+${previewBlock(preview) ? `${previewBlock(preview)}\n\n` : ""}## How to work
 
 1. Read the code around the area you have to change, and the project's own instructions.
 2. Load the standards skills that apply to your change with the \`skill\` tool before you write code: \`secure-coding\`, \`ux-heuristics\`, \`accessibility\`, \`react-standards\`, \`shadcn-conventions\`.
@@ -94,6 +123,7 @@ export function buildReviewerPrompt(
     checks: CheckOutcome[]
     diffStat: string
     baseSha: string
+    preview?: PreviewInfo
   },
 ): string {
   const spec = flow.spec
@@ -146,6 +176,11 @@ ${checkLines}
 ${data.diffStat || "(no diff)"}
 \`\`\`
 
+${
+  data.preview
+    ? `The change runs in the preview of the project, at ${data.preview.url}. You can look at it in the browser.\n`
+    : ""
+}
 Read the changed files in full with \`git diff ${data.baseSha}..HEAD\` and the file contents. Judge the code, not the runner.
 
 Load the standards skills that apply to this change with the \`skill\` tool, and \`code-review\` for the format of your findings.
