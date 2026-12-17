@@ -2,9 +2,18 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { detectStack, isFrameworkStack, type PreviewStackId } from "./preview.ts"
+import type { TestCommand } from "./types.ts"
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const TEMPLATE_DIR = join(PLUGIN_DIR, "templates", "project")
+
+/**
+ * The categories of the tests, in the order they run.
+ *
+ * The scripts of the project name them: `test:unit`, `test:e2e`,
+ * `test:integration` and `test:system`.
+ */
+export const TEST_CATEGORIES = ["unit", "e2e", "integration", "system"] as const
 
 export type ProjectInfo = {
   packageManager: "npm" | "pnpm" | "yarn" | "bun"
@@ -15,6 +24,8 @@ export type ProjectInfo = {
   typescript: boolean
   react: boolean
   testCommand?: string
+  /** The categories of the tests of the project. */
+  testCategories: TestCommand[]
   checks: { name: string; command: string }[]
   /** The stack of the preview of the project, when it could be detected. */
   stack?: PreviewStackId
@@ -63,6 +74,17 @@ export function detectProject(dir: string): ProjectInfo {
     checks.push({ name: "deps", command: `${packageManager} audit --audit-level=high` })
   }
 
+  // The categories of the tests. A project without them keeps its whole test
+  // command as the category `unit`.
+  const testCommand = scripts.test ? `${packageManager} test` : undefined
+  const testCategories: TestCommand[] = []
+  for (const name of TEST_CATEGORIES) {
+    if (scripts[`test:${name}`]) testCategories.push({ name, command: run(`test:${name}`) })
+  }
+  if (testCategories.length === 0 && testCommand) {
+    testCategories.push({ name: "unit", command: testCommand })
+  }
+
   return {
     packageManager,
     scripts,
@@ -71,7 +93,8 @@ export function detectProject(dir: string): ProjectInfo {
     sourceFolder,
     typescript: existsSync(join(dir, "tsconfig.json")) || Boolean(dependencies.typescript),
     react: Boolean(dependencies.react),
-    testCommand: scripts.test ? `${packageManager} test` : undefined,
+    testCommand,
+    testCategories,
     checks,
     ...(existsSync(join(dir, "package.json")) ? { stack: detectStack(dir).id } : {}),
   }
@@ -220,7 +243,13 @@ export function scaffoldProject(dir: string, options: { force?: boolean } = {}):
       flowConfigPath,
       JSON.stringify(
         {
-          test: { command: info.testCommand, timeoutMs: 600000 },
+          test: {
+            command: info.testCommand,
+            // The categories of the tests. Every one of them runs, and every
+            // one of them blocks the flow.
+            categories: info.testCategories,
+            timeoutMs: 600000,
+          },
           checks: info.checks,
           limits: { maxFixRounds: 3, maxReviewRounds: 2, stepTimeoutMs: 1800000 },
           worktree: { branchPrefix: "flow/" },

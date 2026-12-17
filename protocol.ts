@@ -1,4 +1,4 @@
-import type { CheckOutcome, FlowRecord, PreviewInfo } from "./types.ts"
+import type { CheckOutcome, FlowRecord, PreviewInfo, TestCommand, TestOutcome } from "./types.ts"
 
 export const MARKER_REPORT = "<!--FLOW:IMPLEMENTATION_REPORT-->"
 export const MARKER_APPROVED = "<!--FLOW:VERDICT:APPROVED-->"
@@ -34,9 +34,30 @@ preview: they use \`FLOW_DEV_URL\` and they trust the certificate of the
 machine.`
 }
 
+/**
+ * The test commands of the project, with the name of their category.
+ *
+ * The implementer runs every one of them, in the order in which they run.
+ */
+export function testCommandText(categories: TestCommand[]): string {
+  if (categories.length === 0) return ""
+  return categories.map((category) => `\`${category.command}\` (${category.name})`).join(", ")
+}
+
+/** The results of the categories of the tests, in words for the human. */
+export function describeTestResults(outcomes: TestOutcome[]): string {
+  if (outcomes.length === 0) return "The project has no test category configured."
+  return outcomes
+    .map(
+      (outcome) =>
+        `### ${outcome.name} (${outcome.ok ? "passed" : "failed"})\n\nCommand: \`${outcome.command}\`\n\n\`\`\`\n${outcome.output}\n\`\`\``,
+    )
+    .join("\n\n")
+}
+
 export function buildImplementerPrompt(
   flow: FlowRecord,
-  testCommand: string | undefined,
+  tests: TestCommand[],
   preview?: PreviewInfo,
 ): string {
   const spec = flow.spec
@@ -67,7 +88,7 @@ ${previewBlock(preview) ? `${previewBlock(preview)}\n\n` : ""}## How to work
 1. Read the code around the area you have to change, and the project's own instructions.
 2. Load the standards skills that apply to your change with the \`skill\` tool before you write code: \`secure-coding\`, \`ux-heuristics\`, \`accessibility\`, \`react-standards\`, \`shadcn-conventions\`.
 3. Implement the change, with the tests and the documentation the task needs.
-4. Run the test command${testCommand ? `: \`${testCommand}\`` : " of the project"} and the project checks that are fast to run. The pipeline runs them again afterwards.
+4. Run the tests of the project${testCommandText(tests) ? `: ${testCommandText(tests)}` : " of the project"} and the project checks that are fast to run. The pipeline runs them again afterwards.
 5. Commit on your branch with a Conventional Commits message.
 6. End your turn with the report marker.
 
@@ -118,8 +139,7 @@ export function buildReviewerPrompt(
   flow: FlowRecord,
   data: {
     report: string
-    testOutput: string
-    testCommand: string
+    tests: TestOutcome[]
     checks: CheckOutcome[]
     diffStat: string
     baseSha: string
@@ -133,6 +153,13 @@ export function buildReviewerPrompt(
       : data.checks
           .map((c) => `- ${c.ok ? "PASS" : "FAIL"} — \`${c.name}\` (\`${c.command}\`)`)
           .join("\n")
+  const testLines =
+    data.tests.length === 0
+      ? "- (no test category ran)"
+      : data.tests
+          .map((t) => `- ${t.ok ? "PASS" : "FAIL"} — \`${t.name}\` (\`${t.command}\`)`)
+          .join("\n")
+  const failedTests = data.tests.filter((test) => !test.ok)
   return `You review one change. Your working directory is the worktree of the change. Read only, never write.
 
 # Task
@@ -158,14 +185,16 @@ ${list(spec.outOfScope, "- (none given)")}
 
 ${data.report || "(no report was found)"}
 
-# Test result
+# Test results
 
-Command: \`${data.testCommand}\`
-
-\`\`\`
-${data.testOutput || "(no output)"}
-\`\`\`
-
+${testLines}
+${
+  failedTests.length > 0
+    ? `\nThe output of the category that failed:\n\n${failedTests
+        .map((test) => `### ${test.name}\n\n\`\`\`\n${test.output}\n\`\`\``)
+        .join("\n\n")}\n`
+    : ""
+}
 # Check results
 
 ${checkLines}

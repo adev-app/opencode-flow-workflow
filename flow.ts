@@ -4,6 +4,7 @@ import {
   detectTestCommand,
   parseModelRef,
   slugify,
+  testCategoriesOf,
 } from "./config.ts"
 import {
   previewContextFor,
@@ -28,6 +29,8 @@ import {
   gitWorktreeAdd,
   gitWorktreeRemove,
   runCommand,
+  runShell,
+  type CommandRunner,
 } from "./runner.ts"
 import {
   buildFixPrompt,
@@ -40,7 +43,7 @@ import {
   MARKER_APPROVED,
   MARKER_CHANGES,
 } from "./protocol.ts"
-import type { CheckOutcome, Ctx, FlowConfig, FlowRecord, PreviewInfo } from "./types.ts"
+import type { CheckOutcome, Ctx, FlowConfig, FlowRecord, PreviewInfo, TestCommand, TestOutcome } from "./types.ts"
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -299,6 +302,69 @@ function describeChecks(outcomes: CheckOutcome[]): string {
     .join("\n\n")
 }
 
+/** The results of the categories of the tests, in words for the human. */
+function describeTests(outcomes: TestOutcome[]): string {
+  if (outcomes.length === 0) return "The project has no test category configured."
+  return outcomes
+    .map((outcome) => `### ${outcome.name} (${outcome.ok ? "passed" : "failed"})\n\nCommand: \`${outcome.command}\`\n\n\`\`\`\n${outcome.output}\n\`\`\``)
+    .join("\n\n")
+}
+
+/**
+ * Run the categories of the tests of a project.
+ *
+ * Every category runs, in the order of the configuration, and the result of
+ * every one of them is kept. A category that fails blocks the flow, and the
+ * fix loop gets the output of the category that failed.
+ */
+export async function runTestCategories(options: {
+  /** The categories of the tests, in the order in which they run. */
+  categories: TestCommand[]
+  /** The folder of the project that is tested. */
+  cwd: string
+  timeoutMs?: number
+  env?: Record<string, string>
+  runner?: CommandRunner
+}): Promise<TestOutcome[]> {
+  const runner = options.runner ?? runShell
+  const outcomes: TestOutcome[] = []
+  for (const category of options.categories) {
+    const result = await runner(category.command, {
+      cwd: options.cwd,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.env ? { env: options.env } : {}),
+    })
+    if (result.exitCode === 127) {
+      throw new Error(
+        `The test command "${category.command}" (${category.name}) does not exist in this project. The orchestrator has to ask the human for the right command.`,
+      )
+    }
+    outcomes.push({
+      name: category.name,
+      command: category.command,
+      ok: result.ok,
+      output: result.output,
+    })
+  }
+  return outcomes
+}
+
+/**
+ * The prompt that sends a failed category of the tests back to the
+ * implementer.
+ *
+ * Only the output of the category that failed goes into it: the output of a
+ * category that passed is noise.
+ */
+export function testFixPrompt(flow: FlowRecord, outcomes: TestOutcome[]): string {
+  const failed = outcomes.filter((outcome) => !outcome.ok)
+  return buildFixPrompt(flow, {
+    name: `test ${failed.map((outcome) => outcome.name).join(", test ")}`,
+    command: failed.map((outcome) => outcome.command).join(", "),
+    output: describeTests(failed),
+  })
+}
+
 async function sendUpdate(ctx: Ctx, flow: FlowRecord, config: FlowConfig, text: string) {
   if (config.progressUpdates === "off") return
   try {
@@ -335,6 +401,13 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
         "NO_TEST_COMMAND: The project has no detectable test command. The orchestrator has to ask the human for one and start the flow again.",
       )
     }
+    // The categories of the tests. The test command of the task wins over
+    // them, and a project with only one test command runs it as the
+    // category `unit`.
+    const categories = flow.spec.testCommand
+      ? [{ name: "unit", command: flow.spec.testCommand }]
+      : testCategoriesOf(config, flow.testCommand)
+    flow.testCategories = categories
 
     flow.baseBranch = await gitBranch(flow.projectDir)
     flow.baseSha = await gitHeadSha(flow.projectDir)
@@ -395,9 +468,9 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       : undefined
 
     // ------------------------------------------------------- implement, verify
-    let prompt = buildImplementerPrompt(flow, flow.testCommand, previewInfo)
+    let prompt = buildImplementerPrompt(flow, categories, previewInfo)
     let report = ""
-    let testOutput = ""
+    let testOutcomes: TestOutcome[] = []
     let checkOutcomes: CheckOutcome[] = []
 
     for (;;) {
@@ -422,32 +495,29 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       }
 
       flow.state = "testing"
-      const test = await runCommand({
-        command: flow.testCommand!,
+      // The tests of the project run in their categories. Every one of them
+      // runs, and every one of them blocks.
+      testOutcomes = await runTestCategories({
+        categories,
         cwd: flow.worktreeDir!,
         timeoutMs: config.test.timeoutMs,
         env,
       })
-      testOutput = test.output
-      if (test.exitCode === 127) {
-        throw new Error(
-          `The test command "${flow.testCommand}" does not exist in this project. The orchestrator has to ask the human for the right command.`,
-        )
-      }
-      if (!test.ok) {
+      const failedTests = testOutcomes.filter((outcome) => !outcome.ok)
+      if (failedTests.length > 0) {
         flow.fixRounds++
         if (flow.fixRounds > limits.maxFixRounds) {
           throw new Error(
-            `The test command \`${flow.testCommand}\` still fails after ${limits.maxFixRounds} rounds.\n\n${test.output}`,
+            `The tests still fail after ${limits.maxFixRounds} rounds.\n\n${describeTests(failedTests)}`,
           )
         }
         await sendUpdate(
           ctx,
           flow,
           config,
-          `[flow ${flow.id}] The tests fail. The findings go back to the implementer (round ${flow.fixRounds} of ${limits.maxFixRounds}).`,
+          `[flow ${flow.id}] The tests fail (${failedTests.map((outcome) => outcome.name).join(", ")}). The findings go back to the implementer (round ${flow.fixRounds} of ${limits.maxFixRounds}).`,
         )
-        prompt = buildFixPrompt(flow, { name: "test", command: flow.testCommand!, output: test.output })
+        prompt = testFixPrompt(flow, testOutcomes)
         continue
       }
 
@@ -492,8 +562,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
         flow.reviewerSessionID,
         buildReviewerPrompt(flow, {
           report,
-          testOutput,
-          testCommand: flow.testCommand!,
+          tests: testOutcomes,
           checks: checkOutcomes,
           diffStat,
           baseSha: flow.baseSha ?? "HEAD",
@@ -587,7 +656,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       flowSummary(flow),
       "",
       `Commit: ${headSha ?? "unknown"}`,
-      `Tests: passed (\`${flow.testCommand}\`)`,
+      `Tests: ${testOutcomes.length === 0 ? "none configured" : testOutcomes.map((o) => `${o.name}: ${o.ok ? "passed" : "failed"}`).join(", ")}`,
       `Checks: ${checkOutcomes.length === 0 ? "none configured" : checkOutcomes.map((o) => `${o.name}: ${o.ok ? "passed" : "failed"}`).join(", ")}`,
       `Review: approved`,
       mergeNote,

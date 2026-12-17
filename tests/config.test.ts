@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { defaultConfig, mergeConfig, parseModelRef, slugify } from "../config.ts"
+import { defaultConfig, mergeConfig, parseModelRef, parseTestCategories, slugify, testCategoriesOf } from "../config.ts"
 
 describe("the three levels of the configuration", () => {
   it("merges the fields of the machine over the defaults of the code", () => {
@@ -8,6 +8,53 @@ describe("the three levels of the configuration", () => {
     expect(config.limits.maxReviewRounds).toBe(defaultConfig().limits.maxReviewRounds)
     expect(config.test.command).toBe("npm test")
     expect(config.test.timeoutMs).toBe(defaultConfig().test.timeoutMs)
+  })
+
+  it("takes the categories of the tests from the project", () => {
+    const machine = mergeConfig(defaultConfig(), {
+      test: { categories: [{ name: "unit", command: "npm run test:unit" }] },
+    })
+    const project = mergeConfig(machine, {
+      test: {
+        categories: [
+          { name: "unit", command: "npm run test:unit" },
+          { name: "e2e", command: "npm run test:e2e" },
+        ],
+      },
+    })
+    expect(project.test.categories).toEqual([
+      { name: "unit", command: "npm run test:unit" },
+      { name: "e2e", command: "npm run test:e2e" },
+    ])
+  })
+
+  it("drops a category without a name or without a command", () => {
+    const config = mergeConfig(defaultConfig(), {
+      test: {
+        categories: [
+          { name: "unit", command: "npm run test:unit" },
+          { name: "e2e" },
+          { command: "npm run test:system" },
+        ],
+      },
+    })
+    expect(config.test.categories).toEqual([{ name: "unit", command: "npm run test:unit" }])
+    expect(parseTestCategories("not a list")).toBeUndefined()
+  })
+
+  it("keeps a project with only a test command as the category unit", () => {
+    const config = mergeConfig(defaultConfig(), { test: { command: "npm test" } })
+    expect(testCategoriesOf(config)).toEqual([{ name: "unit", command: "npm test" }])
+  })
+
+  it("runs the categories of the configuration instead of the whole command", () => {
+    const config = mergeConfig(defaultConfig(), {
+      test: {
+        command: "npm test",
+        categories: [{ name: "e2e", command: "npm run test:e2e" }],
+      },
+    })
+    expect(testCategoriesOf(config)).toEqual([{ name: "e2e", command: "npm run test:e2e" }])
   })
 
   it("lets the project win over the machine", () => {
