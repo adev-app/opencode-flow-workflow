@@ -235,7 +235,8 @@ projects, creates a repository for a new project, pushes a branch and brings
 the commits of the remote in.
 
 The push of the merge happens by itself, after the reviewer approved the
-change. You never push by hand, and the token never comes into a prompt.
+change. You never push a merge by hand, and the token never comes into a
+prompt.
 
 ## Phase 3 — report
 

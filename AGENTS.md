@@ -17,7 +17,7 @@ npm run typecheck     # the type check (tsc --noEmit)
 
 ```text
 index.ts      the tools: flow_init, flow_start, flow_status, flow_cancel,
-              flow_setup, flow_preview
+              flow_setup, flow_preview, flow_github
 flow.ts       the state machine of the pipeline
 config.ts     the three levels of the configuration, the detection, the helpers
 runner.ts     git and the commands
@@ -26,6 +26,7 @@ scaffold.ts   what a new project gets
 setup.ts      the setup of the machine: the questions, the merge, Docker
 ca.ts         the certificate authority of the machine and the trust store
 dns.ts        the name resolution of the machine and the check of the DNS
+github.ts     GitHub: the token, the API, the clone, the push, the sync
 wizard.ts     the guided setup, with the questions
 wizard-cli.ts the guided setup, from the command line
 proxy.ts      the reverse proxy of the previews
@@ -71,6 +72,9 @@ install.sh    the installer
   run without a check.
 - The private keys of the certificate authority stay in the state directory
   of the machine, with the mode 0600, and never appear in a log.
+- The token of GitHub lives in the file of the GitHub CLI, outside of every
+  repository. Git gets it through `GIT_ASKPASS`, the API of GitHub through
+  `curl --netrc-file`, and it never appears in a command line.
 
 ## What the flow does with this repository
 
