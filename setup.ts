@@ -288,6 +288,13 @@ export function validateAnswers(raw: Record<string, unknown>): {
     else questions.push({ ...question("domain"), reason: result.reason })
   }
 
+  const devDomain = text("devDomain")
+  if (devDomain !== undefined && devDomain.trim()) {
+    const result = validateDomain(devDomain)
+    if (result.ok) values.devDomain = result.value
+    else questions.push({ ...question("devDomain"), reason: result.reason })
+  }
+
   const dnsIp = text("dnsIp")
   if (dnsIp !== undefined) {
     const result = validateDnsIp(dnsIp)
@@ -646,12 +653,9 @@ export async function runMachineSetup(
   const merge = mergeSetupAnswers(file, validation.values)
   report.setup = merge.setup
   if (merge.changed.length === 0) {
+    const kept = merge.kept.length > 0 ? ` (${merge.kept.join(", ")})` : ""
     report.skipped.push(
-      outcome(
-        "configuration",
-        true,
-        `The settings of the machine are already there (${merge.kept.join(", ") || "nothing to change"}).`,
-      ),
+      outcome("configuration", true, `The settings of the machine are already there${kept}.`),
     )
   } else if (!(await allowed("writeConfig"))) {
     report.failed.push(

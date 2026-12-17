@@ -122,6 +122,21 @@ export function isAuthorized(request: IncomingMessage, password: string | undefi
   return secretEquals(given, password)
 }
 
+/**
+ * The text of a page, without the meaning of the markup.
+ *
+ * The host of the request and the names of the routes come from the outside,
+ * so they never go into the page as they are.
+ */
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
 /** The page that says that the hostname is not known. */
 export function unknownHostPage(
   host: string,
@@ -132,7 +147,7 @@ export function unknownHostPage(
   const known = routes
     .map(
       (route) =>
-        `<li><code>${hostForRoute(route, domain, devDomain)}</code> &mdash; ${route.kind} preview on port ${route.port}</li>`,
+        `<li><code>${escapeHtml(hostForRoute(route, domain, devDomain))}</code> &mdash; ${escapeHtml(route.kind)} preview on port ${route.port}</li>`,
     )
     .join("\n")
   const list = known
@@ -155,7 +170,7 @@ export function unknownHostPage(
 <body>
 <main>
 <h1>This host is not known</h1>
-<p>The proxy of the machine does not know the host <code>${host}</code>.</p>
+<p>The proxy of the machine does not know the host <code>${escapeHtml(host)}</code>.</p>
 ${list}
 <p>Register a preview with the tool <code>flow_preview</code>.</p>
 </main>
@@ -182,13 +197,26 @@ export function upstreamDownPage(host: string, port: number, reason: string): st
 <body>
 <main>
 <h1>The preview does not answer</h1>
-<p>The preview server for <code>${host}</code> on port ${port} does not answer.</p>
-<p>Reason: ${reason}</p>
+<p>The preview server for <code>${escapeHtml(host)}</code> on port ${port} does not answer.</p>
+<p>Reason: ${escapeHtml(reason)}</p>
 <p>Start the preview server, or check that it listens on the port that was registered.</p>
 </main>
 </body>
 </html>
 `
+}
+
+/**
+ * The headers of a page of the proxy.
+ *
+ * The pages carry nothing but their own text, so nothing of the outside may
+ * come into them.
+ */
+const PAGE_HEADERS = {
+  "Content-Type": "text/html; charset=utf-8",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
 }
 
 /** The headers of the request, for the upstream. */
@@ -245,7 +273,7 @@ export function proxyRequest(
       response.destroy()
       return
     }
-    response.writeHead(502, { "Content-Type": "text/html; charset=utf-8" })
+    response.writeHead(502, PAGE_HEADERS)
     response.end(upstreamDownPage(host, route.port, error.message))
   })
   request.pipe(upstream)
@@ -303,7 +331,7 @@ export function createRequestHandler(
     const match = matchHost(host, options.domain, options.devDomain)
     const route = match ? findRoute(registry, match.project, match.kind) : undefined
     if (!route) {
-      response.writeHead(404, { "Content-Type": "text/html; charset=utf-8" })
+      response.writeHead(404, PAGE_HEADERS)
       response.end(unknownHostPage(host, options.domain, options.devDomain, registry.routes))
       return
     }
