@@ -4,6 +4,36 @@ export const MARKER_REPORT = "<!--FLOW:IMPLEMENTATION_REPORT-->"
 export const MARKER_APPROVED = "<!--FLOW:VERDICT:APPROVED-->"
 export const MARKER_CHANGES = "<!--FLOW:VERDICT:CHANGES_REQUESTED-->"
 
+/**
+ * The markers that the verdict of the reviewer may end with.
+ *
+ * The reviewer answers with one of them: the change is approved, or the
+ * reviewer asks for changes. The pipeline waits for both of them, so that a
+ * verdict that asks for changes is never taken for a missing marker.
+ */
+export const VERDICT_MARKERS = [MARKER_APPROVED, MARKER_CHANGES]
+
+/**
+ * The markers of a worker, in words for a prompt.
+ *
+ * A worker that ends its answer with one of them is heard; a worker that
+ * ends it with none of them is asked again.
+ */
+export function markerList(markers: string[]): string {
+  return markers.map((marker) => `\`${marker}\``).join(" or ")
+}
+
+/**
+ * The prompt that asks a worker again for its answer.
+ *
+ * The prompt names every marker that the worker may end its answer with, so
+ * that a worker that ends its verdict with the marker of the changes is not
+ * asked for the marker of the approval.
+ */
+export function missingMarkerPrompt(markers: string[]): string {
+  return `Your previous answer did not contain the marker ${markerList(markers)}. Answer again with the complete result and end with one of the markers on its own line.`
+}
+
 function list(items: string[] | undefined, empty: string): string {
   if (!items || items.length === 0) return empty
   return items.map((item) => `- ${item}`).join("\n")
