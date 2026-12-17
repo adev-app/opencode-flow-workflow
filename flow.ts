@@ -635,7 +635,20 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
     // The push of the merge. It happens only when the reviewer approved the
     // change, the merge landed on the base branch and the project has a
     // remote. Every other case pushes nothing and says why.
-    const push = await pushMerge(flow, config, mergeNote.startsWith("Merged"), approved)
+    const token = readGithubToken({
+      hostsPath: ghHostsPath(),
+      stateDir: FLOW_STATE_DIR,
+      ...(config.setup.githubOrganization ? { organization: config.setup.githubOrganization } : {}),
+      ...(config.setup.githubAccount ? { account: config.setup.githubAccount } : {}),
+    })
+    const push = await pushMerge({
+      dir: flow.projectDir,
+      ...(flow.baseBranch ? { branch: flow.baseBranch } : {}),
+      merged: mergeNote.startsWith("Merged"),
+      approved,
+      ...(token ? { token: token.token } : {}),
+      stateDir: FLOW_STATE_DIR,
+    })
 
     // The production preview of the project that was merged. It stays until
     // the next flow of the project replaces it. A failure of the preview is
@@ -761,51 +774,47 @@ export function mayPushMerge(options: {
  * The push of the merge.
  *
  * The push never rewrites the history: no force, no tags, and only the base
- * branch of the merge.
+ * branch of the merge. Every other case pushes nothing and says why.
  */
-async function pushMerge(
-  flow: FlowRecord,
-  config: FlowConfig,
-  merged: boolean,
-  approved: boolean,
-): Promise<PushReport> {
-  const token = readGithubToken({
-    hostsPath: ghHostsPath(),
-    stateDir: FLOW_STATE_DIR,
-    ...(config.setup.githubOrganization ? { organization: config.setup.githubOrganization } : {}),
-    ...(config.setup.githubAccount ? { account: config.setup.githubAccount } : {}),
-  })
-  const remote = await gitRemoteUrl({ dir: flow.projectDir })
+export async function pushMerge(options: {
+  /** The checkout of the project. */
+  dir: string
+  /** The base branch of the merge. Only this branch is pushed. */
+  branch?: string
+  /** True when the reviewer approved the change. */
+  approved: boolean
+  /** True when the merge landed on the base branch. */
+  merged: boolean
+  /** The token of the machine, when it has one. */
+  token?: string
+  /** The state directory of the machine. */
+  stateDir?: string
+  runner?: CommandRunner
+}): Promise<PushReport> {
+  const runner = options.runner ?? runShell
+  const remote = await gitRemoteUrl({ dir: options.dir, runner })
   const decision = mayPushMerge({
-    approved,
-    merged,
+    approved: options.approved,
+    merged: options.merged,
     hasRemote: Boolean(remote),
-    hasToken: Boolean(token),
+    hasToken: Boolean(options.token),
   })
   if (!decision.ok) {
     return { pushed: false, commits: [], detail: decision.reason }
   }
-  const branch = flow.baseBranch
-  if (!branch) {
+  if (!options.branch) {
     return {
       pushed: false,
       commits: [],
       detail: "Nothing was pushed: the flow does not know the base branch.",
     }
   }
-  const secret = token?.token
-  if (!secret) {
-    return {
-      pushed: false,
-      commits: [],
-      detail: "Nothing was pushed: there is no GitHub token on the machine.",
-    }
-  }
   return pushBranch({
-    dir: flow.projectDir,
-    branch,
-    stateDir: FLOW_STATE_DIR,
-    token: secret,
+    dir: options.dir,
+    branch: options.branch,
+    ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+    ...(options.token ? { token: options.token } : {}),
+    runner,
   })
 }
 
