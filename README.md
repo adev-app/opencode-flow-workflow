@@ -86,7 +86,76 @@ The TLS comes from the certificate authority of the machine, so a browser of
 the machine trusts the previews without a warning. The routes live in the
 state directory of the machine, outside of every repository.
 
-The tool `flow_preview` registers the preview server of a project:
+### The preview runtime
+
+The plugin builds a project in a container and serves the build:
+
+- the image comes from the project: its own Dockerfile when it has one, a
+  generated one from the detected stack when it has none
+- the dependencies are installed with the lockfile of the project
+- the build runs inside the image
+- the server of the container listens on a port of the machine that the
+  proxy forwards to
+
+The stack is detected from the project (Next.js, Vite, Nuxt, Astro, a static
+build, a Node server) and the project may say how it is built in
+`.opencode/flow.json`:
+
+```jsonc
+"preview": {
+  "stack": "next",
+  "buildCommand": "npm run build",
+  "startCommand": "npm run start",
+  "port": 3000,
+  "readyPath": "/",
+  "timeoutMs": 300000
+}
+```
+
+A preview is registered only when it is ready: the plugin waits until the
+readiness path answers and only then writes the route. A preview that does
+not become ready is reported with the output of its container, and it never
+blocks the flow.
+
+The development preview and its container go when the flow ends. The
+production preview stays and is replaced by the next flow of the project,
+with its old container removed.
+
+### The tests of a project
+
+The pipeline builds the worktree, starts the development preview and runs
+the test command of the project against it. The test command and the checks
+of `.opencode/flow.json` run with these variables in the environment:
+
+| Variable | What it is |
+| --- | --- |
+| `FLOW_DEV_URL` | the URL of the development preview |
+| `FLOW_DEV_HOST` | the hostname of the development preview |
+| `FLOW_PROXY_CA` | the certificate of the machine |
+| `NODE_EXTRA_CA_CERTS` | the certificate of the machine |
+| `SSL_CERT_FILE` | the certificate of the machine |
+| `CURL_CA_BUNDLE` | the certificate of the machine |
+
+The e2e, unit, integration and system tests of a project use `FLOW_DEV_URL`
+and trust the certificate of the machine. The implementer and the reviewer
+get the URL of the preview, so that the reviewer can look at the change in
+the browser.
+
+After the merge, the pipeline builds the project of the base checkout,
+starts the production preview and reports its URL. A failure of the
+production preview is reported, but it never blocks the merge.
+
+### The proxy
+
+The proxy starts with the plugin, when the machine is set up, and it starts
+again as soon as the setup of the machine is complete, without a reload of
+the plugin. The plugin gives back a cleanup when it is unloaded, so that a
+reload never leaves a second proxy behind: the machine always has one
+proxy, and it holds the ports of the machine.
+
+The tool `flow_preview` shows the routes and the state of the proxy that
+really runs, with the ports it really uses and the reason when a port could
+not be bound.
 
 ```text
 flow_preview: action "register", project "my-app", kind "development", port 3001
@@ -117,15 +186,16 @@ does the same without starting a flow.
 flow/
 ├── index.ts, flow.ts, config.ts, runner.ts, protocol.ts, scaffold.ts, types.ts
 │   the plugin: the state machine of the pipeline
-├── setup.ts, ca.ts, wizard.ts, wizard-cli.ts
+├── setup.ts, ca.ts, dns.ts, wizard.ts, wizard-cli.ts
 │   the setup of the machine: the wizard, the certificate authority, Docker
-├── proxy.ts, routes.ts
+├── proxy.ts, proxy-daemon.ts, routes.ts
 │   the reverse proxy of the previews and the registry of the routes
-├── templates/project/      the files a new project gets
-├── global/                 the agents, the skills, the instructions, the defaults
-├── install.sh              the installer
-├── tests/                  the tests of the plugin
-└── docs/plugin.md          the reference of the plugin
+├── preview.ts          the runtime of the previews: the image, the container
+├── templates/project/  the files a new project gets
+├── global/             the agents, the skills, the instructions, the defaults
+├── install.sh          the installer
+├── tests/              the tests of the plugin
+└── docs/plugin.md      the reference of the plugin
 ```
 
 ## The roles

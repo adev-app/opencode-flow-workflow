@@ -25,9 +25,12 @@ protocol.ts   the prompts of the workers and the markers
 scaffold.ts   what a new project gets
 setup.ts      the setup of the machine: the questions, the merge, Docker
 ca.ts         the certificate authority of the machine and the trust store
+dns.ts        the name resolution of the machine and the check of the DNS
 wizard.ts     the guided setup, with the questions
 wizard-cli.ts the guided setup, from the command line
 proxy.ts      the reverse proxy of the previews
+proxy-daemon.ts the proxy of the machine, in a process of its own
+preview.ts    the runtime of the previews: the stack, the image, the container
 routes.ts     the registry of the previews
 types.ts      the shared types
 tests/        the tests of the plugin
@@ -55,6 +58,9 @@ install.sh    the installer
   descriptions and their input schemas are a contract.
 - A new feature comes with its tests and with the documentation that the
   human reads.
+- The previews of the machine are built in a container: the image comes
+  from the project, the dependencies are installed with its lockfile and
+  the build runs inside the image.
 
 ## Security
 
