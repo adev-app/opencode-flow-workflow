@@ -1,6 +1,17 @@
+import { readFileSync } from "node:fs"
 import { createInterface, type Interface } from "node:readline"
 import { Writable } from "node:stream"
 import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
+import {
+  checkGithubToken,
+  ghHostsPath,
+  readGithubToken,
+  setGithubEntry,
+  writeAskpassHelper,
+  writeGithubHosts,
+  writeGithubSecret,
+  type GithubCheck,
+} from "./github.ts"
 import { startDetachedMachineProxy } from "./proxy.ts"
 import type { CommandRunner } from "./runner.ts"
 import {
@@ -37,6 +48,8 @@ export type WizardOptions = {
   configPath?: string
   /** The state directory of the machine. */
   stateDir?: string
+  /** The file of the GitHub CLI. The tests give them one of their own. */
+  hostsPath?: string
   runner?: CommandRunner
   /** The function that asks the DNS server. The tests replace it. */
   resolveDns?: (server: string, name: string) => Promise<string[]>
@@ -182,6 +195,54 @@ export async function askDnsServer(
   return askDnsAddress(reader, output, false)
 }
 
+/**
+ * The question of the organization of GitHub.
+ *
+ * The organization is optional: with it the token belongs to the
+ * organization, without it to the account of the person.
+ */
+export const GITHUB_ORGANIZATION_QUESTION =
+  "The GitHub organization that the token belongs to (an empty answer means the account of the person)"
+
+/**
+ * The report of the check of a token, without the token itself.
+ *
+ * The report names the account or the organization and the permissions that
+ * GitHub names.
+ */
+export function describeGithubCheck(check: GithubCheck): string {
+  const owners: string[] = []
+  if (check.login) owners.push(`the account ${check.login}`)
+  if (check.organizations && check.organizations.length > 0) {
+    owners.push(`the organization ${check.organizations.join(", ")}`)
+  }
+  const owner = owners.length > 0 ? owners.join(" and ") : "the machine"
+  const scopes =
+    check.scopes && check.scopes.length > 0
+      ? check.scopes.join(", ")
+      : "no list of scopes of its own (a fine-grained token has the permissions of the person who made it)"
+  return `GitHub accepted the token. It belongs to ${owner}. Its permissions: ${scopes}.`
+}
+
+/**
+ * Ask a question whose answer may be empty.
+ *
+ * An empty answer keeps the answer that is already there, and the question
+ * shows it, so that the human knows what the machine has.
+ */
+export async function askOptional(
+  reader: Reader,
+  output: NodeJS.WritableStream,
+  question: string,
+  current?: string,
+): Promise<string | undefined> {
+  const hint = current ? ` [${current}]` : ""
+  output.write(`${question}${hint}: `)
+  const answer = (await reader.next()).trim()
+  if (!answer) return current
+  return answer
+}
+
 /** The settings of the machine that are already there. */
 export function currentSetup(configPath: string): SetupConfig {
   return asRecord(asRecord(readJsonFile(configPath)).setup) as SetupConfig
@@ -196,6 +257,7 @@ export function currentSetup(configPath: string): SetupConfig {
 export async function runWizard(options: WizardOptions = {}): Promise<SetupReport> {
   const configPath = options.configPath ?? GLOBAL_CONFIG_PATH
   const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const hostsPath = options.hostsPath ?? ghHostsPath()
   const input = options.input ?? process.stdin
   const output = options.output ?? process.stdout
 
@@ -281,6 +343,44 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       answers.proxyPassword = passwordResult.value
     }
 
+    // The token of GitHub. It is asked with a hidden input, because it is a
+    // secret, and an empty answer keeps the token that is there.
+    output.write("The GitHub token (an empty answer keeps the token that is there): ")
+    mute.active = true
+    const token = (await reader.next()).trim()
+    mute.active = false
+    output.write("\n")
+
+    const organization = await askOptional(
+      reader,
+      output,
+      GITHUB_ORGANIZATION_QUESTION,
+      setup.githubOrganization,
+    )
+
+    // The check of the token. The API of GitHub says whether the token works
+    // and which account or organization it belongs to. The token itself never
+    // appears in the report.
+    let check: GithubCheck | undefined
+    let newToken = token
+    if (newToken) {
+      check = await checkGithubToken({
+        token: newToken,
+        stateDir,
+        ...(organization ? { organization } : {}),
+        ...(options.runner ? { runner: options.runner } : {}),
+      })
+      if (check.ok) {
+        output.write(`\n${describeGithubCheck(check)}\n`)
+      } else {
+        output.write(`\n${check.reason ?? "GitHub did not accept the token."}\n`)
+        output.write("The machine keeps working without it.\n")
+        newToken = ""
+      }
+    }
+
+    const account = organization ? undefined : check?.login ?? setup.githubAccount
+
     output.write("\nThese are the settings of the machine:\n")
     output.write(`  domain:        ${answers.domain ?? setup.domain ?? "(unchanged)"}\n`)
     output.write(`  dns server:    ${answers.dnsIp ?? setup.dnsIp ?? "(not set)"}\n`)
@@ -289,6 +389,12 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     output.write(`  http port:     ${answers.httpPort ?? setup.httpPort ?? 80}\n`)
     output.write(
       `  password:      ${answers.proxyPassword ? "yes" : setup.proxyPassword ? "yes (unchanged)" : "no"}\n`,
+    )
+    output.write(
+      `  github token:  ${newToken ? "yes" : setup.githubAccount || setup.githubOrganization ? "yes (unchanged)" : "no"}\n`,
+    )
+    output.write(
+      `  github org:    ${organization ?? setup.githubOrganization ?? "(the account of the person)"}\n`,
     )
     if (answers.domain) {
       output.write(`  dev domain:    ${devDomainOf(answers.domain, setup.devDomain)}\n`)
@@ -331,7 +437,27 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
         return answer
       },
     }
+
+    // The account and the organization of GitHub belong to the settings of
+    // the machine. The token itself never comes into the configuration.
+    if (organization) answers.githubOrganization = organization
+    if (account) answers.githubAccount = account
+
     const report = await runMachineSetup(answers, setupOptions)
+
+    // The token of GitHub goes into the file of the GitHub CLI, outside of
+    // every repository. The entries of other accounts stay as they are.
+    const github = writeGithubToken({
+      token: newToken,
+      stateDir,
+      hostsPath,
+      ...(organization ? { organization } : {}),
+      ...(account ? { account } : {}),
+    })
+    if (github.detail) {
+      if (github.ok) report.done.push({ action: "github", ok: true, detail: github.detail })
+      else report.warnings.push({ action: "github", ok: false, detail: github.detail })
+    }
 
     // The proxy of the machine starts as soon as the setup is complete. The
     // plugin does not have to be reloaded for it.
@@ -347,6 +473,69 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     return report
   } finally {
     interface_.close()
+  }
+}
+
+/**
+ * The token of GitHub, in the file of the GitHub CLI.
+ *
+ * The file keeps the mode 0600 and its folder keeps the mode 0700. The
+ * entries of other accounts stay untouched, and the plugin writes only its
+ * own entry.
+ */
+export function writeGithubToken(options: {
+  /** The token of the human. An empty token keeps the one that is there. */
+  token: string
+  /** The state directory of the machine. */
+  stateDir: string
+  /** The file of the GitHub CLI. */
+  hostsPath?: string
+  /** The organization the token belongs to. */
+  organization?: string
+  /** The account the token belongs to. */
+  account?: string
+}): { ok: boolean; detail: string } {
+  const hostsPath = options.hostsPath ?? ghHostsPath()
+  if (!options.token) {
+    // The token that is there stays. The secret of the machine is refreshed
+    // with it, so that git and the API of GitHub use the same one.
+    const known = readGithubToken({
+      hostsPath,
+      stateDir: options.stateDir,
+      ...(options.organization ? { organization: options.organization } : {}),
+      ...(options.account ? { account: options.account } : {}),
+    })
+    if (!known) {
+      return { ok: true, detail: "There is no GitHub token on the machine. Nothing was changed." }
+    }
+    writeAskpassHelper(options.stateDir)
+    return {
+      ok: true,
+      detail: `The GitHub token was not changed. The one of ${known.name || "the machine"} stays in ${hostsPath}.`,
+    }
+  }
+  const name = options.organization ?? options.account ?? ""
+  if (!name) {
+    return {
+      ok: false,
+      detail:
+        "The account of the GitHub token is unknown, so the token was not written. The machine keeps working without it.",
+    }
+  }
+  let text = ""
+  try {
+    text = readFileSync(hostsPath, "utf8")
+  } catch {
+    // The file of the GitHub CLI is not there yet.
+  }
+  const section = options.organization ? "organizations" : "users"
+  const next = setGithubEntry(text, { section, name, token: options.token })
+  writeGithubHosts(hostsPath, next)
+  writeGithubSecret(options.stateDir, options.token)
+  writeAskpassHelper(options.stateDir)
+  return {
+    ok: true,
+    detail: `The GitHub token was written into ${hostsPath} under ${section}, for ${name}. The other accounts of the file stay as they are.`,
   }
 }
 
