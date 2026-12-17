@@ -2,6 +2,19 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { FLOW_STATE_DIR, loadConfig, loadMachineConfig, parseModelRef, slugify } from "./config.ts"
 import { runFlow } from "./flow.ts"
+import {
+  cloneRepository,
+  createProject,
+  createRepository,
+  ghHostsPath,
+  githubStatus,
+  isLinkedWorktree,
+  isRepositoryName,
+  parseRepository,
+  pushBranch,
+  readGithubToken,
+  syncProject,
+} from "./github.ts"
 import { closeMachineProxy, ensureMachineProxy, machineProxyStatus, type MachineProxy } from "./proxy.ts"
 import { findRoute, hostForRoute, loadRoutes, removeRoute, routesPath, saveRoutes, upsertRoute } from "./routes.ts"
 import { hasFlowConfig, scaffoldProject } from "./scaffold.ts"
@@ -17,6 +30,14 @@ import type { Ctx, FlowLimits, FlowRecord, FlowSpec, PreviewRoute, ProxyStatus, 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 
 const flows = new Map<string, FlowRecord>()
+
+/**
+ * The sessions that were synced already.
+ *
+ * The sync of a session runs once: the work of the human and of the other
+ * machines is brought in at the start of the session, and not again.
+ */
+const syncedSessions = new Set<string>()
 
 function newFlowID(): string {
   const stamp = Date.now().toString(36)
@@ -188,6 +209,75 @@ function proxyStatusText(status: ProxyStatus | undefined): string[] {
 }
 
 /**
+ * The branches of the tasks that run right now.
+ *
+ * The sync never touches them: the work of a task belongs to the task.
+ */
+function busyBranches(): string[] {
+  const branches: string[] = []
+  for (const flow of flows.values()) {
+    if (!flow.branch) continue
+    if (flow.state === "done" || flow.state === "cancelled") continue
+    branches.push(flow.branch)
+  }
+  return branches
+}
+
+/**
+ * Does a task run in this project?
+ *
+ * The sync of a session stays away while a task runs: the task holds the
+ * checkout, and the two of them never work in the same repository at the
+ * same time.
+ */
+function flowRunsIn(directory: string): boolean {
+  for (const flow of flows.values()) {
+    if (flow.state === "done" || flow.state === "cancelled") continue
+    if (flow.projectDir === directory) return true
+  }
+  return false
+}
+
+/**
+ * Bring the commits of the remote into the project of a session.
+ *
+ * The sync runs once per session, never in a worktree of a task, and it never
+ * touches the branch of a running task. A session that fails to sync is not
+ * blocked by it.
+ */
+async function syncSession(ctx: Ctx, sessionID: string): Promise<void> {
+  if (!sessionID || syncedSessions.has(sessionID)) return
+  syncedSessions.add(sessionID)
+  try {
+    const session = await ctx.session.get({ sessionID })
+    const dir = session?.location?.directory ?? ctx.location?.directory
+    if (!dir) return
+    // The sync never runs in a worktree of a task: the worktree holds the
+    // work of the task, and its branch belongs to the task.
+    if (await isLinkedWorktree({ dir })) return
+    // The sync stays away while a task runs in the project.
+    if (flowRunsIn(dir)) return
+    const setup = loadMachineConfig().setup
+    const token = readGithubToken({
+      hostsPath: ghHostsPath(),
+      stateDir: FLOW_STATE_DIR,
+      ...(setup.githubOrganization ? { organization: setup.githubOrganization } : {}),
+      ...(setup.githubAccount ? { account: setup.githubAccount } : {}),
+    })
+    const report = await syncProject({
+      dir,
+      stateDir: FLOW_STATE_DIR,
+      ...(token ? { token: token.token } : {}),
+      busyBranches: busyBranches(),
+    })
+    if (!report.notice) return
+    await ctx.session.synthetic({ sessionID, text: `[flow] ${report.detail}` })
+  } catch {
+    // A sync that fails never blocks the session of the human.
+  }
+}
+
+/**
  * The tools of the plugin.
  *
  * They are added to the editor of OpenCode. The function is exported, so
@@ -282,6 +372,10 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         if (spec.acceptanceCriteria.length === 0) {
           return { content: "The task needs at least one acceptance criterion." }
         }
+
+        // The commits of the remote come in at the start of the session, so
+        // that the work of the human and of the other machines is local.
+        void syncSession(ctx, context.sessionID)
 
         const gate = setupGateMessage()
         if (gate) return { content: gate }
@@ -577,6 +671,194 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         return { content: lines.join("\n") }
       },
     })
+
+    editor.add({
+      name: "flow_github",
+      description:
+        "Work with GitHub from the machine: show the state of the token and of the remote, clone a repository into the folder of the projects, create a repository for a new project, push the branch of the project and bring the commits of the remote in. The token of the machine never appears in the output.",
+      options: { codemode: false },
+      input: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["status", "clone", "create", "push", "sync"],
+            description: "What to do. Showing the state by default",
+          },
+          repository: {
+            type: "string",
+            description: "The repository of GitHub, for example owner/name",
+          },
+          name: {
+            type: "string",
+            description:
+              "The name of the project: the folder of a clone, the repository of a create. A clone is named after the repository",
+          },
+          description: {
+            type: "string",
+            description: "The description of the new repository",
+          },
+          organization: {
+            type: "string",
+            description: "The organization that owns the new repository",
+          },
+          public: {
+            type: "boolean",
+            description: "Make the new repository public. It is private by default",
+          },
+          branch: {
+            type: "string",
+            description: "The branch to push. The branch that is checked out by default",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input: unknown, context: any) => {
+        const values = inputRecord(input)
+        const action = typeof values.action === "string" ? values.action : "status"
+        const setup = loadMachineConfig().setup
+        const stateDir = FLOW_STATE_DIR
+        const token = readGithubToken({
+          hostsPath: ghHostsPath(),
+          stateDir,
+          ...(setup.githubOrganization ? { organization: setup.githubOrganization } : {}),
+          ...(setup.githubAccount ? { account: setup.githubAccount } : {}),
+        })
+
+        if (action === "clone" || action === "create") {
+          await ctx.permission.assert({
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: { type: "tool", messageID: context.messageID, id: context.id },
+            action: "flow.github",
+            resources: [action],
+          })
+        }
+
+        const session = await ctx.session.get({ sessionID: context.sessionID })
+        const projectDir = session?.location?.directory ?? ctx.location?.directory
+
+        if (action === "status") {
+          if (!projectDir) return { content: "The project of this session is unknown." }
+          const status = await githubStatus({
+            dir: projectDir,
+            stateDir,
+            ...(setup.githubAccount ? { account: setup.githubAccount } : {}),
+            ...(setup.githubOrganization ? { organization: setup.githubOrganization } : {}),
+          })
+          return { content: status.lines.join("\n") }
+        }
+
+        if (action === "sync") {
+          if (!projectDir) return { content: "The project of this session is unknown." }
+          const report = await syncProject({
+            dir: projectDir,
+            stateDir,
+            ...(token ? { token: token.token } : {}),
+            busyBranches: busyBranches(),
+          })
+          return { content: report.detail }
+        }
+
+        if (action === "push") {
+          if (!projectDir) return { content: "The project of this session is unknown." }
+          const branch = typeof values.branch === "string" && values.branch.trim() ? values.branch.trim() : undefined
+          const report = await pushBranch({
+            dir: projectDir,
+            stateDir,
+            ...(token ? { token: token.token } : {}),
+            ...(branch ? { branch } : {}),
+          })
+          return { content: report.detail }
+        }
+
+        if (action === "clone") {
+          const repository = typeof values.repository === "string" ? values.repository.trim() : ""
+          if (!repository) {
+            return {
+              content: "The repository of GitHub is needed, for example owner/name.",
+            }
+          }
+          const parsed = parseRepository(repository)
+          if (!parsed) {
+            return {
+              content: `The repository "${repository}" cannot be read. Write it like this: owner/name, for example flow/flow-workflow.`,
+            }
+          }
+          const projectsRoot = setup.projectsRoot
+          if (!projectsRoot) {
+            return {
+              content:
+                "The folder of the projects is not set on this machine. Set it up with: bash install.sh --wizard",
+            }
+          }
+          const name =
+            typeof values.name === "string" && values.name.trim() ? values.name.trim() : parsed.name
+          if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+            return {
+              content:
+                "The name of the project may only hold letters, digits, dots, hyphens and underscores.",
+            }
+          }
+          const result = await cloneRepository({
+            repository,
+            target: join(projectsRoot, name),
+            stateDir,
+            ...(token ? { token: token.token } : {}),
+          })
+          return { content: result.lines.join("\n") }
+        }
+
+        if (action === "create") {
+          const name = typeof values.name === "string" ? values.name.trim() : ""
+          if (!isRepositoryName(name)) {
+            return {
+              content:
+                "The name of the repository is needed. It may hold letters, digits, dots, hyphens and underscores.",
+            }
+          }
+          if (!token) {
+            return {
+              content:
+                "There is no GitHub token on the machine, so no repository can be created. The wizard asks for one: bash install.sh --wizard",
+            }
+          }
+          const projectsRoot = setup.projectsRoot
+          if (!projectsRoot) {
+            return {
+              content:
+                "The folder of the projects is not set on this machine. Set it up with: bash install.sh --wizard",
+            }
+          }
+          const organization =
+            typeof values.organization === "string" && values.organization.trim()
+              ? values.organization.trim()
+              : setup.githubOrganization
+          const created = await createRepository({
+            name,
+            stateDir,
+            token: token.token,
+            isPublic: values.public === true,
+            ...(typeof values.description === "string" && values.description.trim()
+              ? { description: values.description.trim() }
+              : {}),
+            ...(organization ? { organization } : {}),
+          })
+          if (!created.ok || !created.repository) {
+            return { content: created.detail }
+          }
+          const project = await createProject({
+            repository: created.repository,
+            target: join(projectsRoot, created.repository.name),
+            stateDir,
+            token: token.token,
+          })
+          return { content: [created.detail, ...project.lines].join("\n") }
+        }
+
+        return { content: `The action "${action}" is not known.` }
+      },
+    })
   }
 }
 
@@ -584,6 +866,22 @@ export default {
   id: "flow",
   async setup(ctx: Ctx) {
     await ctx.tool.transform(addTools(ctx))
+
+    // The sync of a session. The first turn of a session looks at the remote
+    // of the project, so that the work of the human and of the other
+    // machines is local. A runtime that does not know the hook runs the sync
+    // with the tools of the plugin.
+    const hook = (ctx.session as { hook?: unknown } | undefined)?.hook
+    if (typeof hook === "function") {
+      try {
+        await ctx.session.hook("context", async (event: { sessionID?: string }) => {
+          if (!event?.sessionID) return
+          await syncSession(ctx, event.sessionID)
+        })
+      } catch {
+        // The runtime of the server does not know this hook.
+      }
+    }
 
     // The proxy of the previews starts with the plugin, when the machine is
     // set up. It never blocks the start of the server for long, and the

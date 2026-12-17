@@ -24,6 +24,7 @@ describe("the tools of the plugin", () => {
       "flow_cancel",
       "flow_setup",
       "flow_preview",
+      "flow_github",
     ])
   })
 
@@ -67,5 +68,12 @@ describe("the tools of the plugin", () => {
     expect(action.enum).toEqual(["list", "register", "remove"])
     const kind = preview?.input.properties?.kind as { enum: string[] }
     expect(kind.enum).toEqual(["production", "development"])
+  })
+
+  it("takes the actions of GitHub", () => {
+    const github = toolsOfThePlugin().find((tool) => tool.name === "flow_github")
+    const action = github?.input.properties?.action as { enum: string[] }
+    expect(action.enum).toEqual(["status", "clone", "create", "push", "sync"])
+    expect(Object.keys(github?.input.properties ?? {})).toContain("repository")
   })
 })
