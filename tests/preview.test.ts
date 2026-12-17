@@ -18,6 +18,7 @@ import {
   stackWithOverride,
   startPreview,
   stopPreview,
+  sweepPreviews,
   waitForReady,
   writePreviewRecord,
 } from "../preview.ts"
@@ -70,7 +71,9 @@ async function startServer(status = 200): Promise<{ port: number; stop: () => Pr
  * A runner that answers like a machine with a working Docker.
  *
  * It keeps the Dockerfile and the content of the build context of every
- * build, so that a test can look at what the image is really made of.
+ * build, so that a test can look at what the image is really made of. It
+ * also keeps the containers that are there, so that the sweep of the
+ * previews sees what a real machine would see.
  */
 function stubbedDocker(answers: Record<string, CommandResult> = {}): {
   runner: CommandRunner
@@ -81,6 +84,7 @@ function stubbedDocker(answers: Record<string, CommandResult> = {}): {
   const calls: string[] = []
   const dockerfiles: string[] = []
   const contexts: string[] = []
+  const containers = new Set<string>()
   const runner: CommandRunner = async (command) => {
     calls.push(command)
     if (command.startsWith("docker build")) {
@@ -89,8 +93,24 @@ function stubbedDocker(answers: Record<string, CommandResult> = {}): {
       if (file) dockerfiles.push(readFileSync(file, "utf8"))
       if (directory) contexts.push(readdirSync(directory).sort().join(", "))
     }
+    if (command.startsWith("docker create")) {
+      const name = /--name '([^']*)'/.exec(command)?.[1]
+      if (name) containers.add(name)
+    }
+    if (command.startsWith("docker rm --force")) {
+      const name = /'([^']*)'$/.exec(command)?.[1]
+      if (name) containers.delete(name)
+    }
     for (const [prefix, answer] of Object.entries(answers)) {
       if (command.startsWith(prefix)) return answer
+    }
+    if (command.startsWith("docker ps")) {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: [...containers].join("\n"),
+        timedOut: false,
+      }
     }
     return { ok: true, exitCode: 0, output: "", timedOut: false }
   }
@@ -642,6 +662,151 @@ describe("the images of the previews", () => {
 
     // Nothing was built, so nothing was removed.
     expect(calls.some((call) => call.startsWith("docker image rm"))).toBe(false)
+  })
+})
+
+describe("the sweep of the records of the previews", () => {
+  /** A record of a preview, with its container and its image. */
+  function recordOf(project: string, kind: "production" | "development"): {
+    project: string
+    kind: "production" | "development"
+    container: string
+    image: string
+    port: number
+    host: string
+    updatedAt: number
+  } {
+    return {
+      project,
+      kind,
+      container: containerNameOf(project, kind),
+      image: `flow-preview/${project}-${kind}:1`,
+      port: 3000,
+      host: `${project}.${DOMAIN}`,
+      updatedAt: Date.now(),
+    }
+  }
+
+  it("removes the record of a preview whose container is gone, and the image it names", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const record = recordOf("my-app", "production")
+    writePreviewRecord(stateDir, record)
+    const { runner, calls } = stubbedDocker({
+      // The container of the preview is not on the machine any more.
+      "docker ps": { ok: true, exitCode: 0, output: "flow-preview-other-development\n", timedOut: false },
+      "docker images": {
+        ok: true,
+        exitCode: 0,
+        output: "flow-preview/my-app-production:1\n",
+        timedOut: false,
+      },
+    })
+
+    const sweep = await sweepPreviews({ stateDir, runner })
+
+    expect(sweep.removedRecords.length).toBe(1)
+    expect(sweep.removedRecords[0]?.image).toBe(record.image)
+    expect(readPreviewRecord(stateDir, "my-app", "production")).toBeUndefined()
+    expect(calls).toContain(`docker image rm '${record.image}'`)
+  })
+
+  it("keeps the record of a preview whose container is still there, and its image", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const record = recordOf("my-app", "production")
+    writePreviewRecord(stateDir, record)
+    const { runner, calls } = stubbedDocker({
+      "docker ps": {
+        ok: true,
+        exitCode: 0,
+        output: "flow-preview-my-app-production\n",
+        timedOut: false,
+      },
+      "docker images": {
+        ok: true,
+        exitCode: 0,
+        output: "flow-preview/my-app-production:1\n",
+        timedOut: false,
+      },
+    })
+
+    const sweep = await sweepPreviews({ stateDir, runner })
+
+    expect(sweep.removedRecords).toEqual([])
+    expect(readPreviewRecord(stateDir, "my-app", "production")).toBeTruthy()
+    expect(calls).not.toContain(`docker image rm '${record.image}'`)
+  })
+
+  it("keeps every record when Docker does not answer", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    writePreviewRecord(stateDir, recordOf("my-app", "production"))
+    const { runner } = stubbedDocker({
+      "docker ps": { ok: false, exitCode: 1, output: "the daemon is not running", timedOut: false },
+    })
+
+    const sweep = await sweepPreviews({ stateDir, runner })
+
+    expect(sweep.removedRecords).toEqual([])
+    expect(readPreviewRecord(stateDir, "my-app", "production")).toBeTruthy()
+  })
+
+  it("keeps a record whose container the machine cannot be asked about", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    // The container of the record does not belong to the previews: the list
+    // of the machine cannot hold it.
+    writePreviewRecord(stateDir, {
+      ...recordOf("my-app", "production"),
+      container: "a-container-of-another-thing",
+    })
+    const { runner } = stubbedDocker({
+      "docker ps": { ok: true, exitCode: 0, output: "", timedOut: false },
+    })
+
+    const sweep = await sweepPreviews({ stateDir, runner })
+
+    expect(sweep.removedRecords).toEqual([])
+    expect(readPreviewRecord(stateDir, "my-app", "production")).toBeTruthy()
+  })
+
+  it("asks the machine for the containers of the previews", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const { runner, calls } = stubbedDocker()
+
+    await sweepPreviews({ stateDir, runner })
+
+    expect(calls.some((call) => call.startsWith("docker ps --all --filter"))).toBe(true)
+    expect(calls.some((call) => call.includes("name=flow-preview-"))).toBe(true)
+  })
+
+  it("removes the record of a preview whose container is gone when it builds the next preview", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    // The record of a preview whose container an older flow removed.
+    writePreviewRecord(stateDir, recordOf("ghost-app", "production"))
+    const { runner, calls } = stubbedDocker({
+      "docker ps": { ok: true, exitCode: 0, output: "flow-preview-my-app-development\n", timedOut: false },
+      "docker images": {
+        ok: true,
+        exitCode: 0,
+        output: "flow-preview/ghost-app-production:1\n",
+        timedOut: false,
+      },
+    })
+
+    await startPreview({
+      projectDir: project({ "package.json": JSON.stringify({ scripts: { build: "next build" } }) }),
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(readPreviewRecord(stateDir, "ghost-app", "production")).toBeUndefined()
+    expect(calls).toContain("docker image rm 'flow-preview/ghost-app-production:1'")
+    // The record of the preview that was just built stays.
+    expect(readPreviewRecord(stateDir, "my-app", "development")).toBeTruthy()
   })
 })
 
