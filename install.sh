@@ -101,6 +101,9 @@ if [ "$PACKAGE_DIR" != "$CONFIG_DIR/plugins/flow" ]; then
   copy_tree "$PACKAGE_DIR/templates" "$CONFIG_DIR/plugins/flow/templates"
   copy_tree "$PACKAGE_DIR/global" "$CONFIG_DIR/plugins/flow/global"
   copy_tree "$PACKAGE_DIR/docs" "$CONFIG_DIR/plugins/flow/docs"
+  # The tests of the package come with it: the installed copy is a package of
+  # its own and it runs its own tests.
+  copy_tree "$PACKAGE_DIR/tests" "$CONFIG_DIR/plugins/flow/tests"
 fi
 
 # 3. The configuration: merge, never replace.
