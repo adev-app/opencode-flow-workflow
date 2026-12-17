@@ -386,6 +386,23 @@ export function validateAnswers(raw: Record<string, unknown>): {
     }
   }
 
+  // The account and the organization of GitHub. The token itself never comes
+  // through the configuration: it lives in the file of the GitHub CLI.
+  for (const key of ["githubAccount", "githubOrganization"] as const) {
+    const value = text(key)
+    if (value === undefined) continue
+    const name = value.trim()
+    if (!name) continue
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) {
+      questions.push({
+        ...question(key),
+        reason: `The name of GitHub may only hold letters, digits, dots, hyphens and underscores. "${name}" cannot be one.`,
+      })
+      continue
+    }
+    values[key] = name
+  }
+
   return { values, questions }
 }
 

@@ -29,6 +29,7 @@ bash install.sh --wizard            # also set the machine up, with questions
 8  fix loop        a finding goes back to the same implementer session
 9  merge           into the base branch, then the worktree is removed
 10 production      the base checkout is built and served
+11 push            the merge goes to the remote of the project
 ```
 
 Every round keeps the context of its session. A new task gets new sessions.
@@ -43,6 +44,7 @@ Every round keeps the context of its session. A new task gets new sessions.
 | `flow_cancel` | the orchestrator | Stops a running flow, the worktree and the branch stay |
 | `flow_setup` | the orchestrator | Sets the machine up: the domain, the DNS server, the folder of the projects, the certificate authority, the trust store, Docker |
 | `flow_preview` | the orchestrator | Shows the routes of the previews, registers a preview server, removes a route |
+| `flow_github` | the orchestrator | Works with GitHub: the state of the token and of the remote, a clone, a new repository, a push, a sync |
 
 `flow_start` calls the scaffolding itself when the project has no
 `.opencode/flow.json`, so a new project needs no manual work. The scaffolding
@@ -136,7 +138,9 @@ the defaults of the code.
     "fallbackHttpsPort": 8443,
     "fallbackHttpPort": 8080,
     "proxyPassword": null,
-    "dockerNetwork": "flow-preview"
+    "dockerNetwork": "flow-preview",
+    "githubAccount": "my-user",
+    "githubOrganization": null
   }
 }
 ```
@@ -184,10 +188,12 @@ bash ~/.config/opencode/plugins/flow/install.sh --wizard
 
 The wizard asks exactly for the domain, the DNS server and the folder of the
 projects, and optionally for the HTTPS and HTTP ports and for the password of
-the proxy. Every answer is checked before it is used: the domain has at
-least two parts of letters, digits and hyphens, the DNS server is an IPv4 or
-an IPv6 address, and the folder is an absolute path that can be written to.
-An answer that is not accepted is asked again with the reason.
+the proxy. It asks for the token of GitHub with a hidden input and for the
+organization of GitHub, which is optional. Every answer is checked before it
+is used: the domain has at least two parts of letters, digits and hyphens,
+the DNS server is an IPv4 or an IPv6 address, and the folder is an absolute
+path that can be written to. An answer that is not accepted is asked again
+with the reason.
 
 The wizard never changes a setting of the machine without a confirmation, and
 it writes a backup of the file it changes (`flow.json.backup`).
@@ -247,6 +253,8 @@ touch stays as it is.
 | `fallbackHttpPort` | The port the proxy takes when the HTTP port cannot be bound | 8080 |
 | `proxyPassword` | The password of the proxy. Without it the proxy is open | none |
 | `dockerNetwork` | The Docker network of the previews | `flow-preview` |
+| `githubAccount` | The account of GitHub that the token of the machine belongs to | the login that the API of GitHub answers with |
+| `githubOrganization` | The organization of GitHub that the token of the machine belongs to | none, the token belongs to the account of the person |
 
 ### The rules of the merge
 
@@ -379,6 +387,19 @@ that is built: the development preview from the worktree of the task, the
 production preview from the checkout of the machine. A project that starts
 empty is therefore detected from the code that the implementer has written:
 a project with a start script is a Node server, and not a static build.
+
+### The project without a web app
+
+A project without a build script, without a start script and without an
+output folder has nothing to serve. It gets no preview: the plugin builds
+neither an image nor a container for it, and the flow says so in words.
+
+```text
+This project has no web app: it has no build script, no start script and no output folder. It gets no preview.
+```
+
+The project may still say what it is in `preview` of `.opencode/flow.json`:
+a build command or a start command makes it a web app.
 
 The context of the build never carries a build output of the host. The
 folders that a build writes into (`dist`, `build`, `out`) are created empty
@@ -550,6 +571,89 @@ The tool `flow_preview` works with them:
 - A conflict aborts the merge, the branch keeps the work, and the flow
   reports it.
 - The worktree is removed after a successful merge, the branch with it.
+
+## GitHub
+
+The machine can work with GitHub. The wizard asks for a token and for the
+organization it belongs to, and it stores the token in the format of the
+GitHub CLI, outside of every repository and outside of the projects.
+
+### The token of the machine
+
+```yaml
+github.com:
+    users:
+        my-user:
+            oauth_token: <token>
+    organizations:
+        my-org:
+            oauth_token: <token>
+```
+
+- The token belongs to the organization when the wizard asks for one, and to
+  the account of the person otherwise. The organization is optional.
+- The file is `~/.config/gh/hosts.yml`. It keeps the mode 0600 and its
+  folder keeps the mode 0700.
+- The entries of other accounts stay untouched. The plugin parses the file
+  line by line, writes only its own entry and never rewrites what it does
+  not understand.
+- An empty answer keeps the token that is there.
+- The format of the token is not assumed: a classic token, a fine-grained
+  token, a token of an app and a token of an organization are all accepted.
+
+The token never appears in a command line, in a log, in a report or in a
+prompt:
+
+| Where the token goes | How |
+| --- | --- |
+| git | `GIT_ASKPASS`, with a helper that reads the secret file of the machine. Git never asks the terminal for it |
+| the API of GitHub | `curl --netrc-file`, with a file that only the machine can read |
+
+The wizard checks the token against the API of GitHub and reports the
+account or the organization with its permissions, without the token itself.
+A token that does not work is reported as such, and the machine keeps
+working without it.
+
+The token of GitHub and the password of the proxy are two secrets of their
+own. Neither is part of the other, and neither comes into the configuration
+of the machine: the token lives in the file of the GitHub CLI, the password
+in `setup.proxyPassword`.
+
+### The tool of GitHub
+
+| Call | What it does |
+| --- | --- |
+| `flow_github` with `action: "status"` | whether there is a token, which account or organization it belongs to, what the remote of the project is and whether the local branch is behind the remote |
+| `flow_github` with `action: "clone"`, `repository`, `name` | clones the repository into the folder of the projects, named after the repository unless another name is given |
+| `flow_github` with `action: "create"`, `name`, `description`, `organization`, `public` | creates the repository on GitHub, creates the folder of the project, initializes git, writes the flow configuration, the project instructions and the conventions of the project, and makes the first commit |
+| `flow_github` with `action: "push"`, `branch` | pushes the branch of the project to its remote |
+| `flow_github` with `action: "sync"` | fetches the remote and fast-forwards the branch of the project, when the working tree is clean |
+
+A new repository is private, unless the human asks for a public one.
+
+### The push after the merge
+
+The push of the merge is the only automatic action on a remote. It happens
+only when the reviewer approved the change, the merge landed on the base
+branch and the project has a remote. Every other case pushes nothing and
+says why: a conflict, an escalation, a missing review, no remote, no token.
+
+The push never rewrites the history: no force, no tags, and only the base
+branch of the merge.
+
+### The sync at the start of a session
+
+Every new session of the orchestrator looks at the remote of the project and
+fetches the commits that are newer, so that the work of the human and of the
+other machines is local.
+
+- The update is a fast-forward and nothing else: no merge, no rebase, no
+  rewritten history.
+- A working tree with changes is left alone, and the reason is reported.
+- The sync runs once per session, never in a worktree of a task, and it
+  never touches the branch of a running task.
+- The sync and the push report what they did in words: which commits came
+  in, which branch was pushed, and why nothing happened.
 
 ## Why there is no import of the plugin SDK
 

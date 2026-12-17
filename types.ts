@@ -91,6 +91,10 @@ export type SetupConfig = {
   proxyPassword?: string
   /** The Docker network of the previews. */
   dockerNetwork?: string
+  /** The account of GitHub that the token of the machine belongs to. */
+  githubAccount?: string
+  /** The organization of GitHub that the token of the machine belongs to. */
+  githubOrganization?: string
 }
 
 export type FlowLimits = {
