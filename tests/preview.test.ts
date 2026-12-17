@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http"
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -45,10 +45,10 @@ function project(files: Record<string, string>): string {
   return directory
 }
 
-/** A server that answers every request. */
-async function startServer(): Promise<{ port: number; stop: () => Promise<void> }> {
+/** A server that answers every request with a status. */
+async function startServer(status = 200): Promise<{ port: number; stop: () => Promise<void> }> {
   const server: Server = createServer((_request, response) => {
-    response.writeHead(200, { "Content-Type": "text/plain" })
+    response.writeHead(status, { "Content-Type": "text/plain" })
     response.end("the preview answers")
   })
   await new Promise<void>((resolve) => server.listen(0, resolve))
@@ -62,17 +62,35 @@ async function startServer(): Promise<{ port: number; stop: () => Promise<void> 
   return { port, stop }
 }
 
-/** A runner that answers like a machine with a working Docker. */
-function stubbedDocker(answers: Record<string, CommandResult> = {}): { runner: CommandRunner; calls: string[] } {
+/**
+ * A runner that answers like a machine with a working Docker.
+ *
+ * It keeps the Dockerfile and the content of the build context of every
+ * build, so that a test can look at what the image is really made of.
+ */
+function stubbedDocker(answers: Record<string, CommandResult> = {}): {
+  runner: CommandRunner
+  calls: string[]
+  dockerfiles: string[]
+  contexts: string[]
+} {
   const calls: string[] = []
+  const dockerfiles: string[] = []
+  const contexts: string[] = []
   const runner: CommandRunner = async (command) => {
     calls.push(command)
+    if (command.startsWith("docker build")) {
+      const file = /--file '([^']*)'/.exec(command)?.[1]
+      const directory = /'([^']*)'$/.exec(command)?.[1]
+      if (file) dockerfiles.push(readFileSync(file, "utf8"))
+      if (directory) contexts.push(readdirSync(directory).sort().join(", "))
+    }
     for (const [prefix, answer] of Object.entries(answers)) {
       if (command.startsWith(prefix)) return answer
     }
     return { ok: true, exitCode: 0, output: "", timedOut: false }
   }
-  return { runner, calls }
+  return { runner, calls, dockerfiles, contexts }
 }
 
 describe("the stack of a project", () => {
@@ -274,6 +292,21 @@ describe("the readiness of a preview", () => {
     expect(ready.ok).toBe(true)
   })
 
+  it("is ready with a status from 200 to 399", async () => {
+    const server = await startServer(302)
+    const ready = await waitForReady(server.port, "/", 5_000)
+    expect(ready.ok).toBe(true)
+    expect(ready.status).toBe(302)
+  })
+
+  it("is not ready when the path answers with a 404", async () => {
+    const server = await startServer(404)
+    const ready = await waitForReady(server.port, "/", 1_000)
+    expect(ready.ok).toBe(false)
+    expect(ready.status).toBe(404)
+    expect(ready.detail).toContain("404")
+  })
+
   it("gives up when the preview does not answer", async () => {
     const ready = await waitForReady(1, "/", 1_000)
     expect(ready.ok).toBe(false)
@@ -323,7 +356,6 @@ describe("the preview of a project", () => {
       projectDir: directory,
       project: "my-app",
       kind: "development",
-      stack: detectStack(directory),
       domain: DOMAIN,
       devDomain: DEV_DOMAIN,
       stateDir,
@@ -354,13 +386,12 @@ describe("the preview of a project", () => {
     const { runner } = stubbedDocker({
       "docker logs": { ok: true, exitCode: 0, output: "the container says it is broken", timedOut: false },
     })
-    const stack = { ...detectStack(directory), timeoutMs: 1_000 }
 
     const result = await startPreview({
       projectDir: directory,
       project: "my-app",
       kind: "development",
-      stack,
+      override: { timeoutMs: 1_000 },
       domain: DOMAIN,
       devDomain: DEV_DOMAIN,
       stateDir,
@@ -370,6 +401,35 @@ describe("the preview of a project", () => {
 
     expect(result.ok).toBe(false)
     expect(result.reason).toContain("did not answer")
+    expect(result.output).toContain("the container says it is broken")
+    const routes = loadRoutes(join(stateDir, "routes.json")).routes
+    expect(routes.length).toBe(0)
+  })
+
+  it("names the status and the output of the container when the preview answers with a 404", async () => {
+    const server = await startServer(404)
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { start: "node server.js" } }),
+    })
+    const { runner } = stubbedDocker({
+      "docker logs": { ok: true, exitCode: 0, output: "the container says it is broken", timedOut: false },
+    })
+
+    const result = await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      override: { timeoutMs: 1_000 },
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain("404")
     expect(result.output).toContain("the container says it is broken")
     const routes = loadRoutes(join(stateDir, "routes.json")).routes
     expect(routes.length).toBe(0)
@@ -387,7 +447,6 @@ describe("the preview of a project", () => {
       projectDir: directory,
       project: "my-app",
       kind: "development",
-      stack: detectStack(directory),
       domain: DOMAIN,
       devDomain: DEV_DOMAIN,
       stateDir,
@@ -420,7 +479,6 @@ describe("the preview of a project", () => {
       projectDir: directory,
       project: "my-app",
       kind: "production",
-      stack: detectStack(directory),
       domain: DOMAIN,
       devDomain: DEV_DOMAIN,
       stateDir,
@@ -432,5 +490,130 @@ describe("the preview of a project", () => {
     expect(build).toBeTruthy()
     expect(build).toContain(`--file '${join(directory, "Dockerfile")}'`)
     expect(existsSync(join(directory, "Dockerfile"))).toBe(true)
+  })
+})
+
+describe("the detection of the stack per build", () => {
+  it("detects the stack when the image is built, from the folder that is built", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    // The project starts empty: the implementer has not written any code.
+    const worktree = project({})
+    const { runner, dockerfiles } = stubbedDocker()
+
+    await startPreview({
+      projectDir: worktree,
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    // The implementer wrote a server.
+    writeFileSync(
+      join(worktree, "package.json"),
+      JSON.stringify({ scripts: { start: "node server.js" } }),
+    )
+
+    await startPreview({
+      projectDir: worktree,
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(dockerfiles[0]).not.toContain("CMD npm run start")
+    expect(dockerfiles[1]).toContain("CMD npm run start")
+  })
+
+  it("builds the development preview from the worktree and the production preview from the checkout", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const checkout = project({})
+    const worktree = project({
+      "package.json": JSON.stringify({ scripts: { start: "node server.js" } }),
+    })
+    const { runner, dockerfiles } = stubbedDocker()
+
+    await startPreview({
+      projectDir: worktree,
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+    await startPreview({
+      projectDir: checkout,
+      project: "my-app",
+      kind: "production",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(dockerfiles[0]).toContain("CMD npm run start")
+    expect(dockerfiles[1]).not.toContain("CMD npm run start")
+  })
+
+  it("never carries a build output of the host into the image", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "vite build", start: "node server.js" } }),
+    })
+    // The implementer built on the host before the flow.
+    mkdirSync(join(directory, "dist"), { recursive: true })
+    writeFileSync(join(directory, "dist", "index.html"), "the build of the host")
+    const { runner, dockerfiles, contexts } = stubbedDocker()
+
+    await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(contexts[0]).not.toContain("dist")
+    expect(dockerfiles[0]).toContain("RUN mkdir -p dist build out")
+    expect(dockerfiles[0]).toContain("RUN npm run build")
+  })
+
+  it("keeps the folders of a project that has no build", async () => {
+    const server = await startServer()
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({})
+    mkdirSync(join(directory, "dist"), { recursive: true })
+    writeFileSync(join(directory, "dist", "index.html"), "the site of the project")
+    const { runner, dockerfiles, contexts } = stubbedDocker()
+
+    await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(contexts[0]).toContain("dist")
+    expect(dockerfiles[0]).not.toContain("RUN npm run build")
   })
 })

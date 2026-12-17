@@ -384,10 +384,10 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
     )
 
     // The preview of the project. The workers get its URL, so that the
-    // reviewer can look at the change in the browser.
+    // reviewer can look at the change in the browser. The stack of the
+    // preview is detected later, when its image is built.
     preview = previewContextFor({
       projectDir: flow.projectDir,
-      ...(flow.worktreeDir ? { worktreeDir: flow.worktreeDir } : {}),
       override: config.preview,
     })
     const previewInfo: PreviewInfo | undefined = preview
@@ -660,7 +660,7 @@ async function buildDevelopmentPreview(
     projectDir: flow.worktreeDir!,
     project: preview.project,
     kind: "development",
-    stack: preview.stack,
+    override: preview.override,
     domain: preview.domain,
     devDomain: preview.devDomain,
     stateDir: preview.stateDir,
@@ -706,7 +706,7 @@ async function buildProductionPreview(
     projectDir: flow.projectDir,
     project: preview.project,
     kind: "production",
-    stack: preview.stack,
+    override: preview.override,
     domain: preview.domain,
     devDomain: preview.devDomain,
     stateDir: preview.stateDir,

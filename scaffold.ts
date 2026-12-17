@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { detectStack } from "./preview.ts"
+import { detectStack, isFrameworkStack, type PreviewStackId } from "./preview.ts"
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const TEMPLATE_DIR = join(PLUGIN_DIR, "templates", "project")
@@ -17,7 +17,7 @@ export type ProjectInfo = {
   testCommand?: string
   checks: { name: string; command: string }[]
   /** The stack of the preview of the project, when it could be detected. */
-  stack?: string
+  stack?: PreviewStackId
 }
 
 export type ScaffoldReport = {
@@ -228,8 +228,8 @@ export function scaffoldProject(dir: string, options: { force?: boolean } = {}):
           merge: { enabled: true, target: "current", cleanupWorktree: true, deleteBranch: true },
           progressUpdates: "milestones",
           // The preview of the project. The keys that are not there are
-          // detected from the project itself.
-          preview: info.stack ? { stack: info.stack } : {},
+          // detected from the project itself, when the image is built.
+          preview: info.stack && isFrameworkStack(info.stack) ? { stack: info.stack } : {},
         },
         null,
         2,
