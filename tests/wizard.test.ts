@@ -4,6 +4,27 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { changedKeys, runWizard } from "../wizard.ts"
+import { runShell, type CommandRunner } from "../runner.ts"
+
+/**
+ * A machine without Docker.
+ *
+ * The tests of the plugin never touch Docker: its commands are stubbed, so
+ * that the tests need neither Docker nor the network. The other commands
+ * run for real: openssl makes the certificate of the machine, and it is a
+ * local program.
+ */
+const withoutDocker: CommandRunner = async (command, options) => {
+  if (/^(docker|systemctl|service)\s/.test(command)) {
+    return {
+      ok: false,
+      exitCode: 127,
+      output: `${command}: command not found`,
+      timedOut: false,
+    }
+  }
+  return runShell(command, options)
+}
 
 /** A DNS server that knows the domain and points it at the machine. */
 async function resolveDns(server: string, name: string): Promise<string[]> {
@@ -43,6 +64,7 @@ describe("the guided setup of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir,
+      runner: withoutDocker,
       resolveDns,
       machineIps: ["10.10.10.20"],
       startProxy,
@@ -76,6 +98,7 @@ describe("the guided setup of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath: join(directory, "flow.json"),
       stateDir: join(directory, "state"),
+      runner: withoutDocker,
       resolveDns,
       machineIps: ["10.10.10.20"],
       startProxy,
@@ -103,7 +126,8 @@ describe("the guided setup of the machine", () => {
         output: stream as unknown as NodeJS.WritableStream,
         configPath,
         stateDir,
-        resolveDns,
+        runner: withoutDocker,
+      resolveDns,
         machineIps: ["10.10.10.20"],
         startProxy,
       })
@@ -132,6 +156,7 @@ describe("the guided setup of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir,
+      runner: withoutDocker,
       resolveDns,
       machineIps: ["10.10.10.20"],
       startProxy,
