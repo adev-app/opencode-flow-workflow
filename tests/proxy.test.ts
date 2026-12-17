@@ -255,6 +255,42 @@ describe("the proxy of the previews", () => {
     expect(answer.headers["content-type"]).toContain("x-x509-ca-cert")
   })
 
+  it("serves the certificate of the machine without a password", async () => {
+    const { port } = await startProxyFor([], {
+      password: "secret-password",
+      caCertificate: "-----BEGIN CERTIFICATE-----\nthe ca\n",
+    })
+
+    const page = await ask(port, `ca.${DOMAIN}`)
+    expect(page.status).toBe(200)
+    expect(page.body).toContain("<h1>")
+    // The page says that the download needs no password.
+    expect(page.body).toContain("no password")
+
+    const certificate = await ask(port, `ca.${DOMAIN}`, { path: "/ca.crt" })
+    expect(certificate.status).toBe(200)
+    expect(certificate.body).toContain("BEGIN CERTIFICATE")
+  })
+
+  it("keeps the password of the proxy on the other hosts", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor(
+      [{ project: "my-app", kind: "production", port: production.port }],
+      { password: "secret-password" },
+    )
+
+    const withoutPassword = await ask(port, `my-app.${DOMAIN}`)
+    expect(withoutPassword.status).toBe(401)
+    expect(withoutPassword.headers["www-authenticate"]).toContain("Basic")
+
+    const withWrongPassword = await ask(port, `my-app.${DOMAIN}`, { password: "another-password" })
+    expect(withWrongPassword.status).toBe(401)
+    expect(withWrongPassword.headers["www-authenticate"]).toContain("Basic")
+
+    const withPassword = await ask(port, `my-app.${DOMAIN}`, { password: "secret-password" })
+    expect(withPassword.status).toBe(200)
+  })
+
   it("shows the instructions of the certificate of the machine", async () => {
     const { port } = await startProxyFor([])
     const answer = await ask(port, `ca.${DOMAIN}`)
