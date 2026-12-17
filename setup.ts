@@ -2,7 +2,7 @@ import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, 
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { ensureCertificateAuthority, installTrustedCertificate } from "./ca.ts"
-import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
+import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, parseRequiredTestCategories, readJsonFile } from "./config.ts"
 import { checkLocalDns } from "./dns.ts"
 import { DOCKER_INSTALL_COMMAND } from "./requirements.ts"
 import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
@@ -519,6 +519,23 @@ export function validateAnswers(raw: Record<string, unknown>): {
       continue
     }
     values[key] = name
+  }
+
+  // The categories of the tests that every project of the machine has. The
+  // names come from the outside, so they are checked before they are used.
+  const requiredCategories = raw.requiredTestCategories
+  if (requiredCategories !== undefined && requiredCategories !== null) {
+    const list = Array.isArray(requiredCategories) ? requiredCategories : []
+    const parsed = parseRequiredTestCategories(list)
+    if (parsed && parsed.length > 0) {
+      values.requiredTestCategories = parsed
+    } else {
+      questions.push({
+        ...question("requiredTestCategories"),
+        reason:
+          "The categories of the tests have to be names like unit, e2e, integration or system.",
+      })
+    }
   }
 
   return { values, questions }

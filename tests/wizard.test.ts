@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSy
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { changedKeys, runWizard } from "../wizard.ts"
+import { changedKeys, runWizard, validateTestCategories } from "../wizard.ts"
 import { runShell, type CommandRunner } from "../runner.ts"
 
 /**
@@ -126,7 +126,7 @@ describe("the guided setup of the machine", () => {
     const stateDir = join(directory, "state")
     const projectsRoot = join(directory, "projects")
 
-    const answers = ["local.test", "127.0.0.1", projectsRoot, "443", "80", "secret-password", "n", "", "", "y", "n", "n"]
+    const answers = ["local.test", "127.0.0.1", projectsRoot, "443", "80", "secret-password", "", "n", "", "", "y", "n", "n"]
     const input = inputFrom(answers)
     const { stream, text } = sink()
 
@@ -169,6 +169,7 @@ describe("the guided setup of the machine", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -209,8 +210,8 @@ describe("the guided setup of the machine", () => {
     // The second one has one: the wizard asks whether it is the right one.
     // The second run does not ask about Docker: the answer of the first run
     // is remembered.
-    const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "n", "", "", "y", "n", "n"]
-    const second = ["", "y", join(directory, "projects"), "443", "80", "", "n", "", "", "y", "n", "n"]
+    const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
+    const second = ["", "y", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
     const runs = [
       { answers: first, requirements: ["n"] },
       { answers: second, requirements: [] },
@@ -252,6 +253,7 @@ describe("the guided setup of the machine", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       "n",
       "",
@@ -301,6 +303,7 @@ describe("the guided setup of the machine", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -344,6 +347,7 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -384,6 +388,7 @@ describe("the DNS server of the machine", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       "n",
       "",
@@ -426,6 +431,7 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -467,6 +473,7 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -506,6 +513,7 @@ describe("the token of GitHub", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       "n",
       "ghp_secret",
@@ -569,6 +577,7 @@ describe("the token of GitHub", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "ghp_secret",
       "",
@@ -615,6 +624,7 @@ describe("the token of GitHub", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       "n",
       "gho_secret",
@@ -667,6 +677,7 @@ describe("the token of GitHub", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -705,6 +716,7 @@ describe("the token of GitHub", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       "n",
       "ghp_secret",
@@ -745,6 +757,7 @@ describe("the web UI of OpenCode", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       "y",
       "flow",
@@ -803,6 +816,7 @@ describe("the web UI of OpenCode", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -848,6 +862,7 @@ describe("the web UI of OpenCode", () => {
       "443",
       "80",
       "",
+      "",
       "y",
       "flow",
       "secret-password",
@@ -857,7 +872,7 @@ describe("the web UI of OpenCode", () => {
       "n",
       "n",
     ]
-    const second = ["", "y", "", "", "", "", "y", "", "", "", "", "y", "n", "n"]
+    const second = ["", "y", "", "", "", "", "", "y", "", "", "", "", "y", "n", "n"]
     const runs = [
       { answers: first, requirements: ["n"] },
       { answers: second, requirements: [] },
@@ -914,6 +929,7 @@ describe("the web UI of OpenCode", () => {
       "",
       "",
       "",
+      "",
       "n",
       "",
       "",
@@ -958,6 +974,7 @@ describe("the web UI of OpenCode", () => {
       "443",
       "80",
       "",
+      "",
       // The web server of the machine does not answer.
       "y",
       "9999",
@@ -1000,6 +1017,7 @@ describe("the web UI of OpenCode", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       // The human does not want the web UI to be started.
       "n",
@@ -1055,6 +1073,7 @@ describe("the requirements of the machine", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       "n",
       "",
@@ -1126,6 +1145,7 @@ describe("the requirements of the machine", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -1173,6 +1193,7 @@ describe("the requirements of the machine", () => {
       "443",
       "80",
       "",
+      "",
       "n",
       "",
       "",
@@ -1188,6 +1209,7 @@ describe("the requirements of the machine", () => {
       join(directory, "projects"),
       "443",
       "80",
+      "",
       "",
       "n",
       "",
@@ -1232,5 +1254,99 @@ describe("the requirements of the machine", () => {
     expect(secondSink.text()).not.toContain("May Docker be installed")
     const docker = report.skipped.find((entry) => entry.action === "requirement docker")
     expect(docker?.detail).toContain("the human said no")
+  })
+})
+
+describe("the categories of the tests of the machine", () => {
+  it("shows them and lets the human change them", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "unit, e2e",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = inputFrom(answers)
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("The categories of the tests that every project of the machine has")
+    expect(text()).toContain("unit, e2e, integration, system")
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { requiredTestCategories?: string[] }
+    }
+    expect(config.setup.requiredTestCategories).toEqual(["unit", "e2e"])
+  })
+
+  it("keeps the categories that are there when the answer is empty", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    writeFileSync(
+      configPath,
+      JSON.stringify({ setup: { domain: "local.test", requiredTestCategories: ["unit"] } }, null, 2),
+    )
+    const answers = [
+      "",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = inputFrom(answers)
+    const { stream } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { requiredTestCategories?: string[] }
+    }
+    expect(config.setup.requiredTestCategories).toEqual(["unit"])
+  })
+
+  it("does not accept a name that is not a name", () => {
+    expect(validateTestCategories("unit, e2e").ok).toBe(true)
+    expect(validateTestCategories("unit, e2e tests").ok).toBe(false)
+    expect(validateTestCategories("").ok).toBe(false)
   })
 })

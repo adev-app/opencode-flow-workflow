@@ -44,6 +44,33 @@ export function testCommandText(categories: TestCommand[]): string {
   return categories.map((category) => `\`${category.command}\` (${category.name})`).join(", ")
 }
 
+/**
+ * The section that tells the implementer what the categories of the machine
+ * are and what the project has to do with them.
+ *
+ * The words are the words of the agents: the tests run against the preview
+ * of the worktree, and a category that is missing is built.
+ */
+export function testCategoryBlock(
+  categories: TestCommand[],
+  required: string[] | undefined,
+  preview?: PreviewInfo,
+): string {
+  if (categories.length === 0) return ""
+  const requiredText = required && required.length > 0 ? required.join(", ") : "none"
+  const present = testCommandText(categories)
+  const against = preview
+    ? "The tests of the project run against the preview of the worktree: they use `FLOW_DEV_URL` and they trust the certificate of the machine. A test that starts a server of its own does not test the preview."
+    : "The tests of the project run against the preview of the worktree when the machine has one. A test that starts a server of its own does not test the preview."
+  return `## The categories of the tests
+
+The machine requires these categories: ${requiredText}. This project has these: ${present}.
+
+${against}
+
+A category that the machine requires and that the project does not have is built, with a test that checks the behaviour of the project. When that is not possible, the report says so with the reason.`
+}
+
 /** The results of the categories of the tests, in words for the human. */
 export function describeTestResults(outcomes: TestOutcome[]): string {
   if (outcomes.length === 0) return "The project has no test category configured."
@@ -59,8 +86,10 @@ export function buildImplementerPrompt(
   flow: FlowRecord,
   tests: TestCommand[],
   preview?: PreviewInfo,
+  options?: { requiredCategories?: string[] },
 ): string {
   const spec = flow.spec
+  const categories = testCategoryBlock(tests, options?.requiredCategories, preview)
   return `You implement one task. Your working directory is already your isolated git worktree. Do not change directory, do not touch the parent checkout, do not touch other worktrees.
 
 # Task
@@ -83,7 +112,7 @@ ${list(spec.constraints, "- (none given)")}
 ${list(spec.outOfScope, "- (none given)")}
 
 ${spec.notes ? `## Notes from the orchestrator\n\n${spec.notes}\n` : ""}
-${previewBlock(preview) ? `${previewBlock(preview)}\n\n` : ""}## How to work
+${previewBlock(preview) ? `${previewBlock(preview)}\n\n` : ""}${categories ? `${categories}\n\n` : ""}## How to work
 
 1. Read the code around the area you have to change, and the project's own instructions.
 2. Load the standards skills that apply to your change with the \`skill\` tool before you write code: \`secure-coding\`, \`ux-heuristics\`, \`accessibility\`, \`react-standards\`, \`shadcn-conventions\`.
@@ -144,6 +173,8 @@ export function buildReviewerPrompt(
     diffStat: string
     baseSha: string
     preview?: PreviewInfo
+    /** The categories of the tests that the machine requires. */
+    requiredCategories?: string[]
   },
 ): string {
   const spec = flow.spec
@@ -160,6 +191,10 @@ export function buildReviewerPrompt(
           .map((t) => `- ${t.ok ? "PASS" : "FAIL"} — \`${t.name}\` (\`${t.command}\`)`)
           .join("\n")
   const failedTests = data.tests.filter((test) => !test.ok)
+  const requiredText =
+    data.requiredCategories && data.requiredCategories.length > 0
+      ? data.requiredCategories.join(", ")
+      : "none"
   return `You review one change. Your working directory is the worktree of the change. Read only, never write.
 
 # Task
@@ -198,6 +233,23 @@ ${
 # Check results
 
 ${checkLines}
+
+# The categories of the tests
+
+The machine requires these categories: ${requiredText}.
+
+Every category of the project has to exist, has to run against the preview of
+the worktree, and its test has to check the behaviour of the project. A test
+that is empty, that is skipped silently or that only checks that the process
+starts does not count.
+
+Name every category with its result, one line for each, in this form:
+
+- \`<the category>\`: accepted
+- \`<the category>\`: rejected — the reason why it is not accepted
+
+A category that you reject is not merged: the change goes back to the
+implementer.
 
 # The diff
 
@@ -246,4 +298,42 @@ export function parseVerdict(text: string): Verdict {
     return { approved: false, findings: text.slice(0, changesIndex).trim(), found: true }
   }
   return { approved: false, findings: text.trim(), found: false }
+}
+
+/** What the reviewer said about one category of the tests. */
+export type CategoryVerdict = {
+  /** The name of the category. */
+  name: string
+  /** True when the reviewer accepted the category. */
+  accepted: boolean
+  /** The reason of the reviewer, when it gave one. */
+  reason?: string
+}
+
+/**
+ * The verdicts of the reviewer about the categories of the tests.
+ *
+ * The reviewer writes one line for every category, and the pipeline reads
+ * them: a category that the reviewer rejected blocks the merge, even when the
+ * reviewer approves the change in the end.
+ */
+export function parseCategoryVerdicts(text: string): CategoryVerdict[] {
+  if (!text) return []
+  const out: CategoryVerdict[] = []
+  for (const line of text.split("\n")) {
+    const match = /^\s*[-*]\s*`?([A-Za-z0-9_-]+)`?\s*:\s*(accepted|rejected)\b(.*)$/i.exec(line)
+    if (!match) continue
+    const name = match[1]
+    if (!name) continue
+    const reason = (match[3] ?? "")
+      .trim()
+      .replace(/^[—–\-:]\s*/, "")
+      .trim()
+    out.push({
+      name,
+      accepted: match[2]!.toLowerCase() === "accepted",
+      ...(reason ? { reason } : {}),
+    })
+  }
+  return out
 }

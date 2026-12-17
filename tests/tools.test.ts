@@ -25,6 +25,7 @@ describe("the tools of the plugin", () => {
       "flow_setup",
       "flow_preview",
       "flow_github",
+      "flow_prepare",
     ])
   })
 
@@ -65,7 +66,13 @@ describe("the tools of the plugin", () => {
       "installTrustStore",
       "installDocker",
       "startDocker",
+      "requiredTestCategories",
     ])
+  })
+
+  it("takes the confirmation of the migration of a project", () => {
+    const prepare = toolsOfThePlugin().find((tool) => tool.name === "flow_prepare")
+    expect(Object.keys(prepare?.input.properties ?? {})).toEqual(["confirm", "previewSkill"])
   })
 
   it("takes the actions of the previews", () => {

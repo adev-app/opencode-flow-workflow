@@ -55,6 +55,29 @@ cannot ask questions, so you decide, act, and report.
    it under "Assumptions" in the report. Guessing silently is the only thing
    that is forbidden.
 
+## The tests of the project
+
+The machine has a rule about the tests, and the rule is not a wish of the
+project:
+
+- The tests of the project run against the **preview of the worktree**, the
+  one under the local domain of the machine. The URL of the preview is in
+  `FLOW_DEV_URL`, and the tests read it from there. A test that builds a URL
+  of its own does not test the preview.
+- A test that **starts a server of its own** does not test the preview. When
+  the suite of the project brings its own server and its own base URL, the
+  base URL comes from `FLOW_DEV_URL` and the server of the project goes away.
+- A category that the machine requires and that the project does not have is
+  **built**, with a test that checks the behaviour of the project. A test that
+  is empty, that is skipped silently or that only checks that the process
+  starts does not count.
+- When a category cannot be built, the report says so **with the reason**.
+  The pipeline runs the categories that the project has, and the reviewer
+  checks the ones that are missing.
+
+The rules of the preview of this project are in
+`.opencode/skills/preview/SKILL.md`, when the project has that file.
+
 ## How to work
 
 1. **Read.** Read the task, the acceptance criteria and the code around the
