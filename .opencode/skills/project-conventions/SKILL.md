@@ -25,6 +25,9 @@ setup.ts      the setup of the machine: the questions, the merge, Docker
 ca.ts         the certificate authority of the machine and the trust store
 wizard.ts     the guided setup, with the questions
 wizard-cli.ts the guided setup, from the command line
+requirements.ts the requirements of a fresh machine and the questions of them
+distribution.ts the distribution of the machine: its packages and its trust store
+hidden.ts     the hidden input of the secrets of the wizard
 proxy.ts      the reverse proxy of the previews
 routes.ts     the registry of the previews
 types.ts      the shared types
