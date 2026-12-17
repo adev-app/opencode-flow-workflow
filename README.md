@@ -59,6 +59,9 @@ The folder that holds the projects of the machine (for example /home/you/project
 The port of the HTTPS proxy (for example 443) [443]:
 The port of the HTTP proxy (for example 80) [80]:
 The password of the proxy (an empty answer means no password):
+The web UI of OpenCode should be served under opencode.local.test [y/N]: y
+The user name of the web UI of OpenCode [opencode]:
+The password of the web UI of OpenCode (an empty answer keeps the password that is there):
 ```
 
 Every answer is checked before it is used, and an answer that is not
@@ -115,7 +118,8 @@ it. The format of the token is not assumed: a classic token, a fine-grained
 token, a token of an app and a token of an organization are all accepted.
 
 The token of GitHub and the password of the proxy are two secrets of their
-own. Neither is part of the other.
+own. Neither is part of the other. The password of the web UI of OpenCode
+is a third one.
 
 ### The tool of GitHub
 
@@ -163,6 +167,7 @@ of the machine gets its own hostname:
 | `https://my-app.local.test` | the production preview of `my-app` |
 | `https://my-app.dev.local.test` | the development preview of `my-app` |
 | `https://ca.local.test` | the page that says how to install the certificate of the machine |
+| `https://opencode.local.test` | the web UI of OpenCode, when the machine serves it |
 
 The TLS comes from the certificate authority of the machine, so a browser of
 the machine trusts the previews without a warning. The routes live in the
@@ -235,6 +240,51 @@ so in words.
 The development preview and its container go when the flow ends. The
 production preview stays and is replaced by the next flow of the project,
 with its old container removed.
+
+### The web UI of OpenCode
+
+The web UI of OpenCode is a service of the machine and not a preview: there
+is no container, no image and no build, and it is not in the registry of the
+previews. The proxy of the machine serves it under `opencode.<domain>` and
+forwards it to the web server of the machine, which listens on
+`10.10.10.27:9999` by default. The address and the port are settings of the
+machine.
+
+The wizard asks whether the web UI should be served there, and asks for the
+user name and the password when the answer is yes:
+
+```text
+The web UI of OpenCode should be served under opencode.local.test [y/N]: y
+The user name of the web UI of OpenCode [opencode]:
+The password of the web UI of OpenCode (an empty answer keeps the password that is there):
+```
+
+The password is asked with a hidden input, and it goes into the `setup`
+section of the configuration of the machine, next to the password of the
+proxy. The file of the machine keeps the mode 0600 as soon as it holds a
+password.
+
+The proxy asks for the user name and the password with Basic Auth before it
+forwards anything, and it compares the answer in constant time, like the
+password of the proxy. The password of the web UI is a secret of its own: it
+is not the password of the proxy and not the password of the web server of
+the machine. A machine with a password on the proxy and a password on the
+web UI asks twice: once for the proxy and once for the web UI.
+
+The web server of the machine has a password of its own: the key
+`OPENCODE_PASSWORD` of `/etc/opencode/web.env`. The proxy replaces the
+`Authorization` header of the browser with the credentials of the web server
+when it can read them, so that the browser is asked once and not twice. When
+the file cannot be read, the header of the browser goes through unchanged and
+the web server asks the browser for its own login. The report of the wizard
+and the status of the machine say which of the two it is.
+
+The certificate of the machine covers the host: the browser of the machine
+trusts `opencode.<domain>` like every other host of the machine.
+
+The answer is no when the human does not want the web UI there: the settings
+of the web UI are taken away from the configuration of the machine, and the
+route is gone.
 
 ### The tests of a project
 
@@ -329,6 +379,7 @@ flow/
 │   the setup of the machine: the wizard, the certificate authority, Docker
 ├── proxy.ts, proxy-daemon.ts, routes.ts
 │   the reverse proxy of the previews and the registry of the routes
+├── webui.ts          the web UI of OpenCode: the route and the credentials
 ├── preview.ts          the runtime of the previews: the image, the container
 ├── templates/project/  the files a new project gets
 ├── global/             the agents, the skills, the instructions, the defaults
@@ -397,10 +448,12 @@ Three levels, merged field by field:
 
 The `setup` section of the machine file holds the settings of the machine:
 the domain, the DNS server, the folder of the projects, the ports of the
-proxy, the password of the proxy and the account or the organization of
-GitHub that the token belongs to. The wizard writes them, and it never
-overwrites a key that is already there. The token itself never comes into
-the configuration: it lives in the file of the GitHub CLI.
+proxy, the password of the proxy, the host, the user name and the password
+of the web UI of OpenCode, and the account or the organization of GitHub
+that the token belongs to. The wizard writes them, and it never overwrites a
+key that is already there. The token itself never comes into the
+configuration: it lives in the file of the GitHub CLI. A file that holds a
+password keeps the mode 0600.
 
 See [docs/plugin.md](docs/plugin.md) for every key.
 

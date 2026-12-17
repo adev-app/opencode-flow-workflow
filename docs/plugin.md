@@ -42,7 +42,7 @@ Every round keeps the context of its session. A new task gets new sessions.
 | `flow_start` | the orchestrator | Starts a task: worktree, implementer, tests, checks, reviewer, merge |
 | `flow_status` | the orchestrator | Shows the state of the flows, with the history |
 | `flow_cancel` | the orchestrator | Stops a running flow, the worktree and the branch stay |
-| `flow_setup` | the orchestrator | Sets the machine up: the domain, the DNS server, the folder of the projects, the certificate authority, the trust store, Docker |
+| `flow_setup` | the orchestrator | Sets the machine up: the domain, the DNS server, the folder of the projects, the certificate authority, the trust store, Docker, the web UI of OpenCode |
 | `flow_preview` | the orchestrator | Shows the routes of the previews, registers a preview server, removes a route |
 | `flow_github` | the orchestrator | Works with GitHub: the state of the token and of the remote, a clone, a new repository, a push, a sync |
 
@@ -59,6 +59,29 @@ never overwrites a file that already exists.
 
 They win over the limits of the configuration and they apply to this task
 only. A small task does not have to wait for the rounds of a big one.
+
+`flow_setup` takes the answers of the machine, and the answers of the web UI
+of OpenCode with them:
+
+```jsonc
+{
+  "domain": "local.test",
+  "dnsIp": "10.10.10.11",
+  "projectsRoot": "/srv/projects",
+  "httpsPort": 443,
+  "httpPort": 80,
+  "proxyPassword": "the-password-of-the-proxy",
+  "serveWebUi": true,
+  "webUiHost": "opencode.local.test",
+  "webUiUser": "opencode",
+  "webUiPassword": "the-password-of-the-web-ui",
+  "webUiAddress": "10.10.10.27",
+  "webUiPort": 9999
+}
+```
+
+`serveWebUi: false` takes the settings of the web UI away from the
+configuration of the machine, and the route is gone.
 
 ## What the scaffolding writes
 
@@ -138,6 +161,11 @@ the defaults of the code.
     "fallbackHttpsPort": 8443,
     "fallbackHttpPort": 8080,
     "proxyPassword": null,
+    "webUiHost": "opencode.local.test",
+    "webUiUser": "opencode",
+    "webUiPassword": null,
+    "webUiAddress": "10.10.10.27",
+    "webUiPort": 9999,
     "dockerNetwork": "flow-preview",
     "githubAccount": "my-user",
     "githubOrganization": null
@@ -189,11 +217,13 @@ bash ~/.config/opencode/plugins/flow/install.sh --wizard
 The wizard asks exactly for the domain, the DNS server and the folder of the
 projects, and optionally for the HTTPS and HTTP ports and for the password of
 the proxy. It asks for the token of GitHub with a hidden input and for the
-organization of GitHub, which is optional. Every answer is checked before it
-is used: the domain has at least two parts of letters, digits and hyphens,
-the DNS server is an IPv4 or an IPv6 address, and the folder is an absolute
-path that can be written to. An answer that is not accepted is asked again
-with the reason.
+organization of GitHub, which is optional. It asks whether the web UI of
+OpenCode should be served under `opencode.<domain>`, and for the user name
+and the password of the web UI when the answer is yes. Every answer is
+checked before it is used: the domain has at least two parts of letters,
+digits and hyphens, the DNS server is an IPv4 or an IPv6 address, and the
+folder is an absolute path that can be written to. An answer that is not
+accepted is asked again with the reason.
 
 The wizard never changes a setting of the machine without a confirmation, and
 it writes a backup of the file it changes (`flow.json.backup`).
@@ -252,6 +282,11 @@ touch stays as it is.
 | `fallbackHttpsPort` | The port the proxy takes when the HTTPS port cannot be bound | 8443 |
 | `fallbackHttpPort` | The port the proxy takes when the HTTP port cannot be bound | 8080 |
 | `proxyPassword` | The password of the proxy. Without it the proxy is open | none |
+| `webUiHost` | The host of the web UI of OpenCode | `opencode.<domain>` |
+| `webUiUser` | The user name that the proxy asks for on the host of the web UI | `opencode` |
+| `webUiPassword` | The password that the proxy asks for on the host of the web UI. Without it the web UI is not served | none |
+| `webUiAddress` | The address of the web server of the machine | `10.10.10.27` |
+| `webUiPort` | The port of the web server of the machine | `9999` |
 | `dockerNetwork` | The Docker network of the previews | `flow-preview` |
 | `githubAccount` | The account of GitHub that the token of the machine belongs to | the login that the API of GitHub answers with |
 | `githubOrganization` | The organization of GitHub that the token of the machine belongs to | none, the token belongs to the account of the person |
@@ -262,8 +297,14 @@ touch stays as it is.
   field by field.
 - A key that the human has already set is never overwritten, unless the
   human asks for it explicitly. The wizard says that it kept it.
+- A key that the human asked to take away goes away. The wizard asks
+  whether the web UI of OpenCode is served, and the settings of the web UI
+  are taken away when the answer is no.
 - A key that the plugin does not know stays untouched, and the file stays
   valid JSON.
+- A file that holds a password keeps the mode 0600: the password of the
+  proxy and the password of the web UI of OpenCode are secrets of the
+  machine.
 - A setup that runs a second time with the same answers rewrites nothing:
   no second certificate authority, no new keys, no duplicated keys. It
   reports the configuration that is already there.
@@ -289,9 +330,9 @@ repository:
 └── routes.json     the registry of the previews
 ```
 
-The leaf certificate covers `*.<domain>`, `*.<devDomain>` and `ca.<domain>`.
-It is valid for 825 days and it is replaced when it comes close to its
-expiry; the root certificate stays.
+The leaf certificate covers `*.<domain>`, `*.<devDomain>`, `ca.<domain>` and
+`opencode.<domain>`. It is valid for 825 days and it is replaced when it
+comes close to its expiry; the root certificate stays.
 
 The private keys never leave the state directory and never appear in a log,
 a report or a repository.
@@ -499,6 +540,7 @@ port of the machine.
 | `<project>.<domain>` | the production preview of the project |
 | `<project>.dev.<domain>` | the development preview of the project |
 | `ca.<domain>` | the page that says how to install the certificate of the machine |
+| `opencode.<domain>` | the web UI of OpenCode, when the machine serves it |
 
 - When a privileged port cannot be bound, the proxy takes the fallback port
   and says so, instead of staying silent.
@@ -539,6 +581,55 @@ When a password is configured, every host of the proxy asks for it with Basic
 Auth. The password comes from `setup.proxyPassword` of the machine or from
 the environment variable `FLOW_PROXY_PASSWORD`, never from a repository. The
 auth is off when there is no password.
+
+### The web UI of OpenCode
+
+The web UI of OpenCode is a service of the machine and not a preview: there
+is no container, no image and no build, and it is not in the registry of the
+previews. The proxy serves it under `opencode.<domain>` and forwards it to
+the web server of the machine, which listens on `10.10.10.27:9999` by
+default. The address and the port are the settings `webUiAddress` and
+`webUiPort` of the machine.
+
+The wizard asks whether the web UI should be served there, and asks for the
+user name and the password when the answer is yes:
+
+```text
+The web UI of OpenCode should be served under opencode.local.test [y/N]: y
+The user name of the web UI of OpenCode [opencode]:
+The password of the web UI of OpenCode (an empty answer keeps the password that is there):
+```
+
+- The password is asked with a hidden input, and an empty answer keeps the
+  password that is there.
+- The host, the user name and the password go into the `setup` section of
+  the configuration of the machine. The file keeps the mode 0600 as soon as
+  it holds a password.
+- The answer is no: the settings of the web UI are taken away from the
+  configuration of the machine and the route is gone.
+- The proxy asks for the user name and the password with Basic Auth before
+  it forwards anything, and it compares the answer in constant time, like
+  the password of the proxy.
+- The password of the web UI is a secret of its own. It is not the password
+  of the proxy, and it is not the password of the web server of the machine.
+  A machine with a password on the proxy and a password on the web UI asks
+  twice: once for the proxy and once for the web UI.
+
+The web server of the machine has a password of its own: the key
+`OPENCODE_PASSWORD` of `/etc/opencode/web.env`, the file that the systemd
+unit of the web server loads.
+
+- The proxy replaces the `Authorization` header of the browser with the
+  credentials of the web server when it can read that file, so that the
+  browser is asked once and not twice.
+- When the file cannot be read, the header of the browser goes through
+  unchanged, and the web server asks the browser for its own login.
+- The report of the wizard and the status of the machine say which of the
+  two it is.
+
+The certificate of the machine covers the host: the leaf certificate holds
+`opencode.<domain>`, and the wildcard `*.<domain>` covers it as well. The
+browser of the machine trusts it like every other host of the machine.
 
 ### The routes
 
@@ -619,7 +710,8 @@ working without it.
 The token of GitHub and the password of the proxy are two secrets of their
 own. Neither is part of the other, and neither comes into the configuration
 of the machine: the token lives in the file of the GitHub CLI, the password
-in `setup.proxyPassword`.
+in `setup.proxyPassword`. The password of the web UI of OpenCode is a third
+secret of its own, in `setup.webUiPassword`.
 
 ### The tool of GitHub
 

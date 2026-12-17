@@ -33,6 +33,7 @@ proxy.ts      the reverse proxy of the previews
 proxy-daemon.ts the proxy of the machine, in a process of its own
 preview.ts    the runtime of the previews: the stack, the image, the container
 routes.ts     the registry of the previews
+webui.ts      the web UI of OpenCode: the route and the credentials
 types.ts      the shared types
 tests/        the tests of the plugin
 templates/    the files that a new project gets
