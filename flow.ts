@@ -37,6 +37,7 @@ import {
   buildImplementerPrompt,
   buildReviewResponsePrompt,
   buildReviewerPrompt,
+  describeTestResults,
   parseReport,
   parseVerdict,
   MARKER_REPORT,
@@ -302,14 +303,6 @@ function describeChecks(outcomes: CheckOutcome[]): string {
     .join("\n\n")
 }
 
-/** The results of the categories of the tests, in words for the human. */
-function describeTests(outcomes: TestOutcome[]): string {
-  if (outcomes.length === 0) return "The project has no test category configured."
-  return outcomes
-    .map((outcome) => `### ${outcome.name} (${outcome.ok ? "passed" : "failed"})\n\nCommand: \`${outcome.command}\`\n\n\`\`\`\n${outcome.output}\n\`\`\``)
-    .join("\n\n")
-}
-
 /**
  * Run the categories of the tests of a project.
  *
@@ -361,7 +354,7 @@ export function testFixPrompt(flow: FlowRecord, outcomes: TestOutcome[]): string
   return buildFixPrompt(flow, {
     name: `test ${failed.map((outcome) => outcome.name).join(", test ")}`,
     command: failed.map((outcome) => outcome.command).join(", "),
-    output: describeTests(failed),
+    output: describeTestResults(failed),
   })
 }
 
@@ -508,7 +501,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
         flow.fixRounds++
         if (flow.fixRounds > limits.maxFixRounds) {
           throw new Error(
-            `The tests still fail after ${limits.maxFixRounds} rounds.\n\n${describeTests(failedTests)}`,
+            `The tests still fail after ${limits.maxFixRounds} rounds.\n\n${describeTestResults(failedTests)}`,
           )
         }
         await sendUpdate(
