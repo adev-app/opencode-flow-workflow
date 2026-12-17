@@ -190,6 +190,13 @@ curl -o flow-local-ca.crt http://ca.local.test/ca.crt
 The page works over plain HTTP and over HTTPS, because a browser has to be
 able to read it before it trusts the certificate.
 
+The host `ca.<domain>` is the only host of the proxy that is open: it asks
+for no password. A browser that does not trust the certificate of the
+machine yet cannot answer a password prompt, and it has to be able to
+download the certificate before it trusts it. The host serves nothing but
+the certificate and its instructions. The password of the proxy keeps
+protecting the previews and the web UI of OpenCode.
+
 ### The preview runtime
 
 The plugin builds a project in a container and serves the build:
@@ -236,6 +243,18 @@ A project without a web app gets no preview: a project without a build
 script, without a start script and without an output folder has nothing to
 serve. The plugin builds neither an image nor a container for it, and it says
 so in words.
+
+Every build of a preview gets an image of its own, with a tag of its own.
+The images of the previews do not stay behind:
+
+- the image of the previous preview of a project goes with it, when the next
+  preview of the same project and the same kind is built. The image comes
+  from the record of the preview, and not from a guess about its name.
+- the image of a preview goes with the preview, when the flow ends. It stays
+  when another preview of the machine still uses it.
+- the images of the previews that no preview uses any more are removed with
+  the next build, so that the disk of the machine does not fill up over the
+  weeks. The images of the other things of the machine are never touched.
 
 The development preview and its container go when the flow ends. The
 production preview stays and is replaced by the next flow of the project,
