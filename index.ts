@@ -2,7 +2,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { FLOW_STATE_DIR, loadConfig, loadMachineConfig, parseModelRef, slugify } from "./config.ts"
 import { runFlow } from "./flow.ts"
-import { startMachineProxy } from "./proxy.ts"
+import { closeMachineProxy, ensureMachineProxy, machineProxyStatus, type MachineProxy } from "./proxy.ts"
 import { findRoute, hostForRoute, loadRoutes, removeRoute, routesPath, saveRoutes, upsertRoute } from "./routes.ts"
 import { hasFlowConfig, scaffoldProject } from "./scaffold.ts"
 import {
@@ -17,9 +17,6 @@ import type { Ctx, FlowLimits, FlowRecord, FlowSpec, PreviewRoute, ProxyStatus, 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 
 const flows = new Map<string, FlowRecord>()
-
-/** The state of the proxy of the machine, for the tools that report it. */
-let proxyStatus: ProxyStatus | undefined
 
 function newFlowID(): string {
   const stamp = Date.now().toString(36)
@@ -164,6 +161,25 @@ function routesText(routes: PreviewRoute[]): string {
     )
   }
   return lines.join("\n")
+}
+
+/**
+ * The state of the proxy that really runs.
+ *
+ * The ports are the ones the proxy holds, and every problem is named with
+ * the reason it happened.
+ */
+function proxyStatusText(status: ProxyStatus | undefined): string[] {
+  if (!status || !status.running) {
+    return ["The proxy of the machine is not running."]
+  }
+  const lines = [
+    `The proxy listens on ${status.httpsPort ? `https port ${status.httpsPort}` : "no https port"} and ${status.httpPort ? `http port ${status.httpPort}` : "no http port"}.`,
+  ]
+  if (status.pid) lines.push(`It runs in the process ${status.pid}.`)
+  for (const note of status.notes) lines.push(note)
+  for (const error of status.errors) lines.push(`The proxy has a problem: ${error}`)
+  return lines
 }
 
 /**
@@ -456,6 +472,15 @@ export function addTools(ctx: Ctx): (editor: any) => void {
             `The previews of the machine are served under <project>.${setup.domain} and <project>.${devDomainOf(setup.domain, setup.devDomain)}.`,
           )
         }
+        // The proxy of the machine starts as soon as the setup is complete.
+        // The plugin does not have to be reloaded for it.
+        if (missingSetupQuestions(setup).length === 0) {
+          const proxy = await ensureMachineProxy()
+          lines.push(...proxyStatusText(proxy.status))
+          if (proxy.reason) lines.push(`The proxy of the machine did not start: ${proxy.reason}`)
+        } else {
+          lines.push("The proxy of the machine starts when the setup of the machine is complete.")
+        }
         return { content: lines.join("\n") }
       },
     })
@@ -537,14 +562,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         }
 
         const lines = [routesText(registry.routes)]
-        if (proxyStatus) {
-          lines.push(
-            `The proxy listens on ${proxyStatus.httpsPort ? `https port ${proxyStatus.httpsPort}` : "no https port"} and ${proxyStatus.httpPort ? `http port ${proxyStatus.httpPort}` : "no http port"}.`,
-          )
-          for (const error of proxyStatus.errors) lines.push(`The proxy has a problem: ${error}`)
-        } else {
-          lines.push("The proxy of the machine is not running.")
-        }
+        lines.push(...proxyStatusText(machineProxyStatus()))
         return { content: lines.join("\n") }
       },
     })
@@ -557,21 +575,24 @@ export default {
     await ctx.tool.transform(addTools(ctx))
 
     // The proxy of the previews starts with the plugin, when the machine is
-    // set up. It never blocks the start of the server.
-    void startMachineProxy()
-      .then((result) => {
-        if (result.handle) {
-          proxyStatus = result.handle.status
-          for (const note of result.handle.status.notes) console.log(`[flow] ${note}`)
-          for (const error of result.handle.status.errors) console.log(`[flow] ${error}`)
-          return
-        }
-        if (result.reason) console.log(`[flow] The proxy of the machine did not start: ${result.reason}`)
-      })
-      .catch((error: unknown) => {
-        console.log(
-          `[flow] The proxy of the machine did not start: ${error instanceof Error ? error.message : String(error)}`,
-        )
-      })
+    // set up. It never blocks the start of the server for long, and the
+    // cleanup below releases its ports when the plugin is unloaded.
+    let proxy: MachineProxy | undefined
+    try {
+      proxy = await ensureMachineProxy()
+      for (const note of proxy.status.notes) console.log(`[flow] ${note}`)
+      for (const error of proxy.status.errors) console.log(`[flow] ${error}`)
+      if (proxy.reason) console.log(`[flow] The proxy of the machine did not start: ${proxy.reason}`)
+    } catch (error) {
+      console.log(
+        `[flow] The proxy of the machine did not start: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+
+    // The API of OpenCode calls the cleanup when the plugin is unloaded. It
+    // closes the proxy, so that a reload never leaves a second proxy behind.
+    return async () => {
+      await closeMachineProxy(proxy)
+    }
   },
 }

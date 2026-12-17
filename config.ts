@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import type { FlowConfig } from "./types.ts"
+import type { FlowConfig, SetupConfig } from "./types.ts"
 
 export const GLOBAL_CONFIG_DIR = join(homedir(), ".config", "opencode")
 
@@ -101,6 +101,17 @@ export function loadConfig(projectDir: string): FlowConfig {
  */
 export function loadMachineConfig(): FlowConfig {
   return mergeConfig(defaultConfig(), readJsonFile(GLOBAL_CONFIG_PATH))
+}
+
+/**
+ * The settings of the machine alone, from the file that is given.
+ *
+ * The proxy and the setup of the machine read the file of the machine, and
+ * the tests give them a file of their own, so that they never touch the
+ * machine they run on.
+ */
+export function loadMachineSetup(configPath: string = GLOBAL_CONFIG_PATH): SetupConfig {
+  return mergeConfig(defaultConfig(), readJsonFile(configPath)).setup
 }
 
 function readPackageJson(dir: string): Record<string, unknown> {

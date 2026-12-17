@@ -157,6 +157,8 @@ export type SetupReport = {
   done: SetupOutcome[]
   skipped: SetupOutcome[]
   failed: SetupOutcome[]
+  /** What the human should look at, without making the setup a failure. */
+  warnings: SetupOutcome[]
   questions: SetupQuestion[]
   setup: SetupConfig
 }
@@ -179,4 +181,6 @@ export type ProxyStatus = {
   fallback: boolean
   errors: string[]
   notes: string[]
+  /** The process that holds the ports of the proxy. */
+  pid?: number
 }

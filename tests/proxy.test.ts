@@ -1,9 +1,16 @@
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from "node:http"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { startProxy, type ProxyHandle } from "../proxy.ts"
+import {
+  closeMachineProxy,
+  ensureMachineProxy,
+  machineProxyStatus,
+  readProxyState,
+  startProxy,
+  type ProxyHandle,
+} from "../proxy.ts"
 import { saveRoutes } from "../routes.ts"
 
 const DOMAIN = "local.test"
@@ -261,5 +268,93 @@ describe("the proxy of the previews", () => {
     const { handle } = await startProxyFor([])
     expect(handle.status.errors.length).toBeGreaterThan(0)
     expect(handle.status.errors[0]).toContain("HTTPS")
+  })
+})
+
+/** A port that nothing listens on right now. */
+async function freePort(): Promise<number> {
+  const server = createServer()
+  await new Promise<void>((resolve) => server.listen(0, resolve))
+  const address = server.address()
+  const port = typeof address === "object" && address ? address.port : 0
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+  return port
+}
+
+describe("the lifecycle of the proxy of the machine", () => {
+  it("holds the configured ports after a reload of the plugin", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-lifecycle-"))
+    const stateDir = join(directory, "state")
+    const configPath = join(directory, "flow.json")
+    const httpPort = await freePort()
+    writeFileSync(
+      configPath,
+      JSON.stringify({ setup: { domain: "local.test", httpPort, httpsPort: 0 } }, null, 2),
+    )
+
+    const first = await ensureMachineProxy({ stateDir, configPath })
+    expect(first.status.running).toBe(true)
+    expect(first.status.httpPort).toBe(httpPort)
+    expect(first.status.errors).toEqual([])
+    expect(readProxyState(stateDir)?.pid).toBe(process.pid)
+
+    // The plugin is loaded again. The proxy of the first copy goes first, so
+    // that the second copy takes the same ports and not the fallback ones.
+    const second = await ensureMachineProxy({ stateDir, configPath })
+    expect(second.status.running).toBe(true)
+    expect(second.status.httpPort).toBe(httpPort)
+    expect(second.status.errors).toEqual([])
+    expect(second.status.fallback).toBe(false)
+
+    // The port answers, and only one proxy listens on it.
+    const answer = await ask(httpPort, "my-app.local.test")
+    expect(answer.status).toBe(404)
+
+    await closeMachineProxy(second)
+    const afterClose = machineProxyStatus({ stateDir })
+    expect(afterClose).toBeUndefined()
+    await expect(ask(httpPort, "my-app.local.test")).rejects.toThrow()
+  })
+
+  it("does not start the proxy while the setup of the machine is incomplete", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-lifecycle-"))
+    const configPath = join(directory, "flow.json")
+    writeFileSync(configPath, JSON.stringify({ setup: { dnsIp: "127.0.0.1" } }, null, 2))
+
+    const proxy = await ensureMachineProxy({
+      stateDir: join(directory, "state"),
+      configPath,
+    })
+    expect(proxy.status.running).toBe(false)
+    expect(proxy.reason).toContain("local domain")
+    expect(proxy.handle).toBeUndefined()
+  })
+
+  it("adopts the proxy of another process instead of starting a second one", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-lifecycle-"))
+    const stateDir = join(directory, "state")
+    const configPath = join(directory, "flow.json")
+    writeFileSync(configPath, JSON.stringify({ setup: { domain: "local.test" } }, null, 2))
+    mkdirSync(stateDir, { recursive: true })
+    writeFileSync(
+      join(stateDir, "proxy.json"),
+      JSON.stringify({
+        // The process of the parent is alive and it is not this one.
+        pid: process.ppid,
+        token: "another-run",
+        httpPort: 8081,
+        httpsPort: 8444,
+        fallback: false,
+        errors: [],
+        notes: [],
+        startedAt: Date.now(),
+      }),
+    )
+
+    const proxy = await ensureMachineProxy({ stateDir, configPath })
+    expect(proxy.external).toBe(true)
+    expect(proxy.status.httpPort).toBe(8081)
+    expect(proxy.status.httpsPort).toBe(8444)
+    expect(proxy.handle).toBeUndefined()
   })
 })
