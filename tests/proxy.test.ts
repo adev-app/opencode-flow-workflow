@@ -8,6 +8,7 @@ import {
   closeMachineProxy,
   createRequestHandler,
   ensureMachineProxy,
+  isOriginAllowed,
   machineProxyStatus,
   readProxyState,
   startProxy,
@@ -132,6 +133,62 @@ function ask(
     )
     request.on("error", reject)
     if (options.body !== undefined) request.write(options.body)
+    request.end()
+  })
+}
+
+/**
+ * A WebSocket upgrade, and the answer of the proxy.
+ *
+ * The answer is the status of the handshake and the text that came with it.
+ * A refused upgrade answers with a status and a text of its own, and an
+ * accepted one answers with the status 101 and the bytes of the socket.
+ */
+function upgrade(
+  port: number,
+  host: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({
+      host: "127.0.0.1",
+      port,
+      path: "/socket",
+      headers: {
+        host,
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        ...headers,
+      },
+    })
+    request.on("upgrade", (response, socket, head) => {
+      // The bytes that came with the answer of the server belong to the
+      // stream of the socket, not to the head of the answer.
+      if (head && head.length > 0) socket.unshift(head)
+      let text = ""
+      socket.on("data", (chunk: Buffer) => {
+        text += chunk.toString("utf8")
+        if (text.includes("hello from the upgrade")) {
+          socket.destroy()
+          resolve({ status: response.statusCode ?? 0, text })
+        }
+      })
+      socket.on("error", reject)
+    })
+    request.on("response", (response) => {
+      // The proxy refused the upgrade with an answer of its own.
+      const chunks: Buffer[] = []
+      response.on("data", (chunk: Buffer) => chunks.push(chunk))
+      response.on("end", () =>
+        resolve({
+          status: response.statusCode ?? 0,
+          text: Buffer.concat(chunks).toString("utf8"),
+        }),
+      )
+    })
+    request.on("error", reject)
     request.end()
   })
 }
@@ -361,39 +418,49 @@ describe("the proxy of the previews", () => {
       { project: "my-app", kind: "production", port: production.port },
     ])
 
-    const message = await new Promise<{ status: number; text: string }>((resolve, reject) => {
-      const request = httpRequest({
-        host: "127.0.0.1",
-        port,
-        path: "/socket",
-        headers: {
-          host: `my-app.${DOMAIN}`,
-          connection: "Upgrade",
-          upgrade: "websocket",
-          "sec-websocket-version": "13",
-          "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
-        },
-      })
-      request.on("upgrade", (response, socket, head) => {
-        // The bytes that came with the answer of the server belong to the
-        // stream of the socket, not to the head of the answer.
-        if (head && head.length > 0) socket.unshift(head)
-        let text = ""
-        socket.on("data", (chunk: Buffer) => {
-          text += chunk.toString("utf8")
-          if (text.includes("hello from the upgrade")) {
-            socket.destroy()
-            resolve({ status: response.statusCode ?? 0, text })
-          }
-        })
-        socket.on("error", reject)
-      })
-      request.on("error", reject)
-      request.end()
+    const message = await upgrade(port, `my-app.${DOMAIN}`)
+
+    expect(message.status).toBe(101)
+    expect(message.text).toContain("hello from the upgrade")
+  })
+
+  it("passes a WebSocket upgrade of the host of the route through", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: production.port },
+    ])
+
+    const message = await upgrade(port, `my-app.${DOMAIN}`, {
+      origin: `https://my-app.${DOMAIN}`,
     })
 
     expect(message.status).toBe(101)
     expect(message.text).toContain("hello from the upgrade")
+  })
+
+  it("refuses a WebSocket upgrade of another origin", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: production.port },
+    ])
+
+    const message = await upgrade(port, `my-app.${DOMAIN}`, {
+      origin: "https://another-site.example",
+    })
+
+    expect(message.status).toBe(403)
+    expect(message.text).toContain("another site")
+  })
+
+  it("refuses a WebSocket upgrade of a sandboxed page", async () => {
+    const production = await startUpstream("production")
+    const { port } = await startProxyFor([
+      { project: "my-app", kind: "production", port: production.port },
+    ])
+
+    const message = await upgrade(port, `my-app.${DOMAIN}`, { origin: "null" })
+
+    expect(message.status).toBe(403)
   })
 
   it("says that the HTTPS port could not be bound when there is no certificate", async () => {
@@ -412,6 +479,32 @@ async function freePort(): Promise<number> {
   await new Promise<void>((resolve) => server.close(() => resolve()))
   return port
 }
+
+describe("the origin of a WebSocket upgrade", () => {
+  it("allows an upgrade without an origin", () => {
+    // A client that sends no origin is not a browser.
+    expect(isOriginAllowed(undefined, `my-app.${DOMAIN}`)).toBe(true)
+    expect(isOriginAllowed("", `my-app.${DOMAIN}`)).toBe(true)
+  })
+
+  it("allows the origin of the host of the route", () => {
+    expect(isOriginAllowed(`https://my-app.${DOMAIN}`, `my-app.${DOMAIN}`)).toBe(true)
+    expect(isOriginAllowed(`http://my-app.${DOMAIN}`, `my-app.${DOMAIN}`)).toBe(true)
+    // The port of the proxy does not make another origin.
+    expect(isOriginAllowed(`https://my-app.${DOMAIN}:8443`, `my-app.${DOMAIN}`)).toBe(true)
+  })
+
+  it("refuses the origin of another site", () => {
+    expect(isOriginAllowed("https://another-site.example", `my-app.${DOMAIN}`)).toBe(false)
+    // The host of another preview of the machine is another origin.
+    expect(isOriginAllowed(`https://other-app.${DOMAIN}`, `my-app.${DOMAIN}`)).toBe(false)
+  })
+
+  it("refuses an origin that is not one", () => {
+    expect(isOriginAllowed("null", `my-app.${DOMAIN}`)).toBe(false)
+    expect(isOriginAllowed("not-an-origin", `my-app.${DOMAIN}`)).toBe(false)
+  })
+})
 
 describe("the lifecycle of the proxy of the machine", () => {
   it("holds the configured ports after a reload of the plugin", async () => {

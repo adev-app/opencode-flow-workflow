@@ -17,6 +17,7 @@ import {
   type SyncReport,
 } from "./github.ts"
 import { closeMachineProxy, ensureMachineProxy, machineProxyStatus, type MachineProxy } from "./proxy.ts"
+import { sweepPreviews } from "./preview.ts"
 import { findRoute, hostForRoute, loadRoutes, removeRoute, routesPath, saveRoutes, upsertRoute } from "./routes.ts"
 import { hasFlowConfig, scaffoldProject } from "./scaffold.ts"
 import {
@@ -999,6 +1000,25 @@ export default {
         }
       }
       await closeMachineProxy(proxy)
+      // The sweep of the previews runs when the machine cleans up: a record
+      // whose container is gone goes with the image that it names, and the
+      // disk of the machine does not keep the image of a preview that died
+      // long ago.
+      try {
+        const sweep = await sweepPreviews()
+        for (const record of sweep.removedRecords) {
+          console.log(
+            `[flow] The record of the preview ${record.project} (${record.kind}) was removed: its container is gone.`,
+          )
+        }
+        for (const image of sweep.removedImages) {
+          console.log(`[flow] The image ${image} of a preview that no preview uses was removed.`)
+        }
+      } catch (error) {
+        console.log(
+          `[flow] The previews of the machine could not be swept: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
     }
   },
 }

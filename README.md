@@ -256,9 +256,31 @@ The images of the previews do not stay behind:
   the next build, so that the disk of the machine does not fill up over the
   weeks. The images of the other things of the machine are never touched.
 
+Every preview has a record in the state directory of the machine: the name of
+its container, the name of its image, its port and its host. A record whose
+container does not exist any more is the record of a preview that is gone: it
+goes with the image that it names, so that nothing keeps the image of a
+preview that died long ago. A record whose container is still there stays, and
+so does its image. The sweep runs when the next preview is built and when the
+machine cleans up, so that a preview that died without leaving a record does
+not keep its image for ever.
+
 The development preview and its container go when the flow ends. The
 production preview stays and is replaced by the next flow of the project,
 with its old container removed.
+
+### The WebSocket of a preview
+
+The proxy passes the WebSocket upgrades through, and it checks the origin of
+the request against the host of the route: an upgrade that comes from a page
+of another site is refused with a clear answer, because a page of another
+site must not be able to open a socket to a preview of the machine. An
+upgrade without an `Origin` header is allowed: a client that sends none is
+not a browser.
+
+The password of the proxy cannot be enforced on a WebSocket handshake in a
+browser, because the browser sends no `Authorization` header there. The
+protection of a preview comes from the page and from the same origin policy.
 
 ### The web UI of OpenCode
 

@@ -339,9 +339,12 @@ function nextStamp(): number {
   return lastStamp
 }
 
+/** The prefix of the names of the containers of the previews. */
+export const PREVIEW_CONTAINER_PREFIX = "flow-preview-"
+
 /** The container of the preview of a project. */
 export function containerNameOf(project: string, kind: RouteKind): string {
-  return `flow-preview-${project}-${kind}`
+  return `${PREVIEW_CONTAINER_PREFIX}${project}-${kind}`
 }
 
 /** The port the preview of a project wants on the machine. */
@@ -538,13 +541,21 @@ function readPreviewRecordFile(path: string): PreviewRecord | undefined {
   }
 }
 
+/** A record of a preview and the file it lives in. */
+type PreviewRecordEntry = {
+  /** The file of the record, in the folder of the records. */
+  path: string
+  /** The record itself. */
+  record: PreviewRecord
+}
+
 /**
- * The records of every preview of the machine.
+ * The records of every preview of the machine, with the files they live in.
  *
- * The records are the truth about the images of the previews: an image that
- * no record names is an image that no preview uses any more.
+ * The file matters: a record is forgotten by the file it lives in, and not
+ * by a name that the record holds.
  */
-export function listPreviewRecords(stateDir: string): PreviewRecord[] {
+function listPreviewRecordEntries(stateDir: string): PreviewRecordEntry[] {
   const directory = previewRecordsDir(stateDir)
   let entries: string[]
   try {
@@ -553,13 +564,24 @@ export function listPreviewRecords(stateDir: string): PreviewRecord[] {
     // The machine has no preview yet.
     return []
   }
-  const records: PreviewRecord[] = []
+  const records: PreviewRecordEntry[] = []
   for (const entry of entries.sort()) {
     if (!entry.endsWith(".json")) continue
-    const record = readPreviewRecordFile(join(directory, entry))
-    if (record) records.push(record)
+    const path = join(directory, entry)
+    const record = readPreviewRecordFile(path)
+    if (record) records.push({ path, record })
   }
   return records
+}
+
+/**
+ * The records of every preview of the machine.
+ *
+ * The records are the truth about the images of the previews: an image that
+ * no record names is an image that no preview uses any more.
+ */
+export function listPreviewRecords(stateDir: string): PreviewRecord[] {
+  return listPreviewRecordEntries(stateDir).map((entry) => entry.record)
 }
 
 /** The images that the previews of the machine use. */
@@ -592,6 +614,35 @@ export async function listPreviewImages(runner: CommandRunner): Promise<string[]
     images.push(image)
   }
   return images
+}
+
+/**
+ * The containers of the previews of the machine, by name.
+ *
+ * The list comes from Docker itself: a container that is not in it does not
+ * exist any more, and the record of a preview whose container is gone is the
+ * record of a preview that is not there.
+ *
+ * The list holds the containers of the previews only: the other containers
+ * of the machine are none of our business, and a machine with many
+ * containers never overflows the answer.
+ *
+ * The list is undefined when Docker does not answer: the machine may be busy,
+ * and a record is never removed because the machine could not be asked.
+ */
+export async function listPreviewContainers(runner: CommandRunner): Promise<Set<string> | undefined> {
+  const answer = await runDocker(
+    runner,
+    `docker ps --all --filter ${shellQuote(`name=${PREVIEW_CONTAINER_PREFIX}`)} --format ${shellQuote("{{.Names}}")}`,
+    60_000,
+  )
+  if (!answer.ok) return undefined
+  const names = new Set<string>()
+  for (const line of answer.output.split("\n")) {
+    const name = line.trim()
+    if (name) names.add(name)
+  }
+  return names
 }
 
 /**
@@ -645,6 +696,56 @@ export async function removeUnusedPreviewImages(options: {
 }
 
 /**
+ * What a sweep of the previews did.
+ */
+export type PreviewSweep = {
+  /** The records that were removed, because their container is gone. */
+  removedRecords: PreviewRecord[]
+  /** The images that were removed. */
+  removedImages: string[]
+}
+
+/**
+ * The sweep of the previews of the machine.
+ *
+ * A record whose container does not exist any more is the record of a
+ * preview that is gone: the record goes with the image that it names, so
+ * that nothing keeps the image of a preview that died long ago. A record
+ * whose container is still there stays, and so does its image.
+ *
+ * The sweep runs when the next preview is built and when the machine cleans
+ * up: a preview that died without leaving a record does not keep its image
+ * for ever.
+ *
+ * The sweep never removes a record when Docker does not answer: a machine
+ * that cannot be asked keeps every record it has.
+ */
+export async function sweepPreviews(options: {
+  stateDir?: string
+  runner?: CommandRunner
+} = {}): Promise<PreviewSweep> {
+  const runner = options.runner ?? runShell
+  const stateDir = options.stateDir ?? FLOW_STATE_DIR
+  const removedRecords: PreviewRecord[] = []
+  const containers = await listPreviewContainers(runner)
+  if (containers) {
+    for (const entry of listPreviewRecordEntries(stateDir)) {
+      const container = entry.record.container
+      // A record whose container the list cannot hold is never removed: the
+      // machine could not be asked about it.
+      if (!container.startsWith(PREVIEW_CONTAINER_PREFIX)) continue
+      if (containers.has(container)) continue
+      removePreviewRecordFile(entry.path)
+      removedRecords.push(entry.record)
+    }
+  }
+  // The image of a record that was removed is not in use any more: it goes
+  // with the other images that no preview uses.
+  const removedImages = await removeUnusedPreviewImages({ stateDir, runner })
+  return { removedRecords, removedImages }
+}
+
+/**
  * Run a command of Docker, and report the failure when it throws.
  *
  * The cleanup of the images never breaks the preview that asked for it: an
@@ -675,8 +776,13 @@ export function writePreviewRecord(stateDir: string, record: PreviewRecord): voi
 
 /** Forget the record of a preview. */
 export function removePreviewRecord(stateDir: string, project: string, kind: RouteKind): void {
+  removePreviewRecordFile(previewRecordPath(stateDir, project, kind))
+}
+
+/** Forget the record of a preview, by the file it lives in. */
+function removePreviewRecordFile(path: string): void {
   try {
-    rmSync(previewRecordPath(stateDir, project, kind), { force: true })
+    rmSync(path, { force: true })
   } catch {
     // The record is gone or was never there.
   }
@@ -944,11 +1050,11 @@ export async function startPreview(options: {
       container,
     }
   } finally {
-    // The images of the previews that no preview uses any more go away with
-    // the build that found them: a build that failed and a preview that never
-    // became ready leave images behind, and the disk of the machine does not
-    // fill up over the weeks.
-    await removeUnusedPreviewImages({ stateDir, runner })
+    // The previews that no preview uses any more go away with the build that
+    // found them: a build that failed and a preview that never became ready
+    // leave images behind, and the disk of the machine does not fill up over
+    // the weeks. A record whose container is gone goes with them.
+    await sweepPreviews({ stateDir, runner })
   }
 }
 

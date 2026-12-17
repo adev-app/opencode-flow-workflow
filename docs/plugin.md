@@ -451,6 +451,33 @@ stay behind on the machine.
 The images of the other things of the machine are never touched: only the
 images of the folder `flow-preview/` are of interest here.
 
+### The records of the previews
+
+Every preview has a record in the state directory of the machine, in
+`previews/<project>-<kind>.json`. The record holds the name of the container,
+the name of the image, the port, the host and the moment of the build. The
+records are the truth about the images of the previews: an image that no
+record names is an image that no preview uses any more.
+
+- **A record whose container does not exist any more goes away.** The
+  container of a preview can be removed by an older flow, by a machine that
+  was cleaned by hand or by Docker itself. The record of such a preview is
+  the record of a preview that is not there: it is removed with the image
+  that it names, so that nothing keeps the image of a preview that died long
+  ago.
+- **A record whose container is still there stays.** Its image stays with it,
+  and it stays when another preview of the machine uses it too.
+- **The sweep runs when the next preview is built and when the machine cleans
+  up.** A preview that died without leaving a record does not keep its image
+  for ever.
+- **The sweep never removes a record it cannot check.** A machine that cannot
+  be asked keeps every record it has, and a record whose container does not
+  belong to the previews stays too.
+
+The sweep of the records and the sweep of the images are one sweep: the image
+of a record that was removed is not in use any more, and it goes with the
+other images that no preview uses.
+
 ### The detection per build
 
 The stack of a preview is detected when its image is built, from the folder
@@ -618,6 +645,26 @@ machine yet cannot answer a password prompt. The password of the proxy
 protects the previews and the web UI of OpenCode, and not the certificate of
 the machine. Every other host keeps its protection, and a wrong password
 still gets the answer that a password is needed.
+
+### The WebSocket upgrades
+
+The proxy passes the WebSocket upgrades through to the preview server of the
+route. An upgrade carries the origin of the page that opens the socket, and
+the proxy compares that origin with the host of the route.
+
+- An upgrade from another origin is refused with the status 403 and with an
+  answer that says what happened. A page of another site must not be able to
+  open a socket to a preview of the machine.
+- An upgrade without an `Origin` header is allowed. A client that sends no
+  origin is not a browser, and a browser always sends the origin of the page
+  that opens the socket.
+
+The password of the proxy cannot be enforced on a WebSocket handshake in a
+browser, because the browser sends no `Authorization` header there. The
+protection of a preview comes from the page and from the same origin policy.
+
+The upgrade of the web UI of OpenCode keeps the credentials of the web UI:
+the proxy asks for the user name and the password before it forwards it.
 
 ### The web UI of OpenCode
 
