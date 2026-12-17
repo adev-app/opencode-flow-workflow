@@ -267,6 +267,10 @@ describe("the proxy of the previews", () => {
     // The page says that the download needs no password.
     expect(page.body).toContain("no password")
 
+    // A wrong password does not lock the host of the certificate out.
+    const withWrongPassword = await ask(port, `ca.${DOMAIN}`, { password: "another-password" })
+    expect(withWrongPassword.status).toBe(200)
+
     const certificate = await ask(port, `ca.${DOMAIN}`, { path: "/ca.crt" })
     expect(certificate.status).toBe(200)
     expect(certificate.body).toContain("BEGIN CERTIFICATE")
