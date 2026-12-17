@@ -7,6 +7,7 @@ import {
   cloneRepository,
   createProject,
   createRepository,
+  isBranchName,
   isLinkedWorktree,
   parseCurlAnswer,
   parseGithubEntries,
@@ -510,5 +511,34 @@ describe("the push of a branch", () => {
     expect(report.pushed).toBe(false)
     expect(report.detail).toContain("no remote")
     expect(calls.some((call) => call.includes("'push'"))).toBe(false)
+  })
+
+  it("pushes nothing when the branch is not the name of a branch", async () => {
+    const directory = temporaryDirectory()
+    const { runner, calls } = stubbed(behindRemote())
+    const report = await pushBranch({
+      dir: directory,
+      branch: "--force",
+      stateDir: directory,
+      token: "ghp_secret",
+      runner,
+    })
+    expect(report.pushed).toBe(false)
+    expect(report.detail).toContain("not the name of a branch")
+    expect(calls.some((call) => call.includes("'push'"))).toBe(false)
+  })
+})
+
+describe("the name of a branch", () => {
+  it("takes the names that git takes", () => {
+    expect(isBranchName("main")).toBe(true)
+    expect(isBranchName("flow/my-task")).toBe(true)
+    expect(isBranchName("release-1.2")).toBe(true)
+  })
+
+  it("takes nothing that git would read as an option", () => {
+    for (const name of ["--force", "-f", "", "main;rm", "a..b", "main/"]) {
+      expect(isBranchName(name), name).toBe(false)
+    }
   })
 })

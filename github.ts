@@ -930,6 +930,16 @@ export type PushReport = {
   detail: string
 }
 
+/** Is this the name of a branch of git? */
+export function isBranchName(value: string): boolean {
+  if (value.length === 0 || value.length > 255) return false
+  // A branch never starts with a hyphen: git would read it as an option.
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value)) return false
+  if (value.includes("..")) return false
+  if (value.endsWith("/") || value.endsWith(".lock")) return false
+  return true
+}
+
 /**
  * Push a branch to the remote of the project.
  *
@@ -969,6 +979,15 @@ export async function pushBranch(options: {
       pushed: false,
       commits: [],
       detail: "The project has no branch that is checked out, so nothing was pushed.",
+    }
+  }
+  // The name of the branch comes from the outside. It is checked before it
+  // reaches git, so that it can never be read as an option.
+  if (!isBranchName(branch)) {
+    return {
+      pushed: false,
+      commits: [],
+      detail: `"${branch}" is not the name of a branch, so nothing was pushed.`,
     }
   }
   const env = options.stateDir ? prepareGithubAuth(options.stateDir, options.token) : undefined
@@ -1224,7 +1243,7 @@ export async function createProject(options: {
   }
   lines.push("The first commit is made.")
   const branch = await gitCurrentBranch({ dir: options.target, runner })
-  if (branch && options.token && options.stateDir) {
+  if (branch && options.token && options.stateDir && isBranchName(branch)) {
     const env = prepareGithubAuth(options.stateDir, options.token)
     const push = await gitRun({
       dir: options.target,

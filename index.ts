@@ -794,7 +794,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
           }
           const name =
             typeof values.name === "string" && values.name.trim() ? values.name.trim() : parsed.name
-          if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+          if (!isRepositoryName(name)) {
             return {
               content:
                 "The name of the project may only hold letters, digits, dots, hyphens and underscores.",
@@ -846,6 +846,11 @@ export function addTools(ctx: Ctx): (editor: any) => void {
           })
           if (!created.ok || !created.repository) {
             return { content: created.detail }
+          }
+          if (!isRepositoryName(created.repository.name)) {
+            return {
+              content: `The repository ${created.repository.name} was created on GitHub, but its name cannot be a folder of the projects.`,
+            }
           }
           const project = await createProject({
             repository: created.repository,
