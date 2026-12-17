@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { FLOW_STATE_DIR, loadConfig, loadMachineConfig, parseModelRef, slugify } from "./config.ts"
+import { FLOW_STATE_DIR, loadConfig, loadMachineConfig, parseModelRef, parseRequiredTestCategories, slugify } from "./config.ts"
 import { runFlow } from "./flow.ts"
 import {
   cloneRepository,
@@ -17,6 +17,14 @@ import {
   type SyncReport,
 } from "./github.ts"
 import { closeMachineProxy, ensureMachineProxy, machineProxyStatus, type MachineProxy } from "./proxy.ts"
+import { missingCategories } from "./policy.ts"
+import {
+  FLOW_CONFIG_PATH,
+  PREVIEW_SKILL_PATH,
+  formatPrepareReport,
+  planProject,
+  writePreparePlan,
+} from "./prepare.ts"
 import { sweepPreviews } from "./preview.ts"
 import { findRoute, hostForRoute, loadRoutes, removeRoute, routesPath, saveRoutes, upsertRoute } from "./routes.ts"
 import { hasFlowConfig, scaffoldProject } from "./scaffold.ts"
@@ -113,6 +121,11 @@ function flowStatusText(flow: FlowRecord): string {
   if (flow.testCategories && flow.testCategories.length > 0) {
     lines.push(`Test categories: ${flow.testCategories.map((category) => category.name).join(", ")}`)
   }
+  if (flow.requiredTestCategories && flow.requiredTestCategories.length > 0) {
+    lines.push(`Required test categories: ${flow.requiredTestCategories.join(", ")}`)
+    const missing = missingCategories(flow.requiredTestCategories, flow.testCategories ?? [])
+    if (missing.length > 0) lines.push(`Missing test categories: ${missing.join(", ")}`)
+  }
   if (flow.previewUrl) lines.push(`Development preview: ${flow.previewUrl}`)
   if (flow.productionUrl) lines.push(`Production preview: ${flow.productionUrl}`)
   if (flow.error) lines.push(`Last error: ${flow.error}`)
@@ -192,6 +205,11 @@ function setupAnswersFromInput(values: Record<string, unknown>): SetupAnswers {
   if (webUiAddress !== undefined) answers.webUiAddress = webUiAddress
   const webUiPort = text("webUiPort")
   if (webUiPort !== undefined) answers.webUiPort = Number(webUiPort)
+  const categories = values.requiredTestCategories
+  if (Array.isArray(categories)) {
+    const parsed = parseRequiredTestCategories(categories)
+    if (parsed) answers.requiredTestCategories = parsed
+  }
   return answers
 }
 
@@ -614,11 +632,28 @@ export function addTools(ctx: Ctx): (editor: any) => void {
             type: "boolean",
             description: "Start the daemon of Docker and enable it",
           },
+          requiredTestCategories: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "The categories of the tests that every project of the machine has. unit, e2e, integration and system by default",
+          },
         },
         additionalProperties: false,
       },
       execute: async (input: unknown) => {
         const values = inputRecord(input)
+        const rawCategories = values.requiredTestCategories
+        if (rawCategories !== undefined) {
+          const list = Array.isArray(rawCategories) ? rawCategories : []
+          const parsed = parseRequiredTestCategories(list)
+          if (!parsed || (parsed.length === 0 && list.length > 0)) {
+            return {
+              content:
+                "The categories of the tests have to be names like unit, e2e, integration or system.",
+            }
+          }
+        }
         const answers = setupAnswersFromInput(values)
         const hasAnswers = Object.keys(answers).length > 0
         if (!hasAnswers && missingSetupQuestions(loadMachineConfig().setup).length > 0) {
@@ -945,6 +980,69 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         return { content: `The action "${action}" is not known.` }
       },
     })
+    editor.add({
+      name: "flow_prepare",
+      description:
+        "Bring a project that is not tailored to the plugin to its shape: it reads the project (package manager, scripts, the folders of the tests, the frameworks, the Dockerfile, the compose file) and writes or updates the .opencode/flow.json of the project with the categories of the tests, the checks of the project and the override of the preview. It never overwrites a value that the human has set, it keeps the keys that it does not know, and it reports every change as a difference. Without a confirmation it only reports what it would do.",
+      options: { codemode: false },
+      input: {
+        type: "object",
+        properties: {
+          confirm: {
+            type: "boolean",
+            description: "Write the files. Without it the tool only reports what it would do",
+          },
+          previewSkill: {
+            type: "boolean",
+            description:
+              "Also write the rules of the preview into .opencode/skills/preview/SKILL.md. It is written by default",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input: unknown, context: any) => {
+        const values = inputRecord(input)
+        const session = await ctx.session.get({ sessionID: context.sessionID })
+        const projectDir = session?.location?.directory ?? ctx.location?.directory
+        if (!projectDir) return { content: "The project of this session is unknown." }
+
+        const plan = planProject(projectDir)
+        if (values.confirm !== true) {
+          return {
+            content: [
+              formatPrepareReport({ ...plan, written: [] }),
+              "",
+              "Nothing was written. Call the tool again with confirm: true to write these changes.",
+            ].join("\n"),
+          }
+        }
+
+        // The human confirms the changes of the project, and only then they
+        // are written.
+        try {
+          await ctx.permission.assert({
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: { type: "tool", messageID: context.messageID, id: context.id },
+            action: "flow.prepare",
+            resources: [FLOW_CONFIG_PATH, PREVIEW_SKILL_PATH],
+          })
+        } catch {
+          return {
+            content:
+              "The changes of the project were not allowed, so nothing was written. The plan of the migration is the same as before.",
+          }
+        }
+
+        const written = writePreparePlan(projectDir, plan, {
+          previewSkill: values.previewSkill !== false,
+        })
+        return {
+          content: formatPrepareReport({ ...plan, written }),
+        }
+      },
+    })
+
   }
 }
 
