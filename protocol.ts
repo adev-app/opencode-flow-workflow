@@ -245,8 +245,8 @@ starts does not count.
 
 Name every category with its result, one line for each, in this form:
 
-- \`unit\`: accepted
-- \`e2e\`: rejected — the suite starts its own server instead of using the preview
+- \`<the category>\`: accepted
+- \`<the category>\`: rejected — the reason why it is not accepted
 
 A category that you reject is not merged: the change goes back to the
 implementer.

@@ -17,7 +17,6 @@ import { asRecord, readJsonFile } from "./config.ts"
 import { isFrameworkStack } from "./preview.ts"
 import { detectProject, TEST_CATEGORIES } from "./scaffold.ts"
 import type { PreviewStackId } from "./preview.ts"
-import type { TestCommand } from "./types.ts"
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const TEMPLATE_DIR = join(PLUGIN_DIR, "templates", "project")
@@ -116,15 +115,6 @@ const COMPOSE_FILES = [
   "compose.yml",
   "compose.yaml",
 ]
-
-function scriptsOf(dir: string): Record<string, string> {
-  const pkg = asRecord(readJsonFile(join(dir, "package.json")))
-  const out: Record<string, string> = {}
-  for (const [name, command] of Object.entries(asRecord(pkg.scripts))) {
-    if (typeof command === "string") out[name] = command
-  }
-  return out
-}
 
 function dependenciesOf(dir: string): Record<string, string> {
   const pkg = asRecord(readJsonFile(join(dir, "package.json")))
@@ -318,7 +308,7 @@ export function detectE2ePreviewUsage(dir: string): E2ePreviewUsage {
 
   for (const [index, line] of lines.entries()) {
     const number = index + 1
-    if (baseUrlLine === undefined && /\bbase[Uu][Rr][Ll]\b/.test(line)) {
+    if (baseUrlLine === undefined && /\bbaseurl\b/i.test(line)) {
       baseUrlLine = number
       baseUrlDetail = line.trim()
       const literal = /:\s*["'`]([^"'`]+)["'`]/.exec(line)?.[1]
@@ -362,6 +352,9 @@ export function describeE2ePreviewUsage(usage: E2ePreviewUsage): string {
     return `The e2e suite of the project runs against the preview of the worktree${
       usage.file ? ` (${usage.file}${usage.line ? `:${usage.line}` : ""})` : ""
     }.`
+  }
+  if (!usage.file && !usage.change) {
+    return "The project has no e2e suite."
   }
   const lines: string[] = ["The e2e suite of the project does not run against the preview of the worktree."]
   if (usage.file) {
@@ -509,12 +502,6 @@ export function describeChanges(changes: ConfigChange[]): string {
 
 // ------------------------------------------------------------- the rules file
 
-/** The categories of the tests of a project, in words for the human. */
-export function categoryNames(categories: { name: string }[]): string {
-  if (categories.length === 0) return "none"
-  return categories.map((category) => category.name).join(", ")
-}
-
 /**
  * The rules of the preview of a project, for the file of its own.
  *
@@ -576,7 +563,11 @@ export type PrepareReport = PreparePlan & {
  */
 export function planProject(dir: string): PreparePlan {
   const landscape = detectTestLandscape(dir)
-  const e2e = detectE2ePreviewUsage(dir)
+  const hasE2e = landscape.categories.some((category) => category.name === "e2e")
+  // A project without an e2e suite has nothing to decide about the preview.
+  const e2e = hasE2e
+    ? detectE2ePreviewUsage(dir)
+    : { usesPreview: false, startsOwnServer: false }
   const existing = readJsonFile(join(dir, FLOW_CONFIG_PATH))
   const upgrade = upgradeFlowConfig(existing, landscape)
   const problems: string[] = []
@@ -699,11 +690,4 @@ export function formatPrepareReport(report: PrepareReport): string {
     lines.push("Nothing was written.")
   }
   return lines.join("\n")
-}
-
-/** The categories of the tests of a project, as the flow needs them. */
-export function testCommandsOf(landscape: TestLandscape): TestCommand[] {
-  return landscape.categories
-    .filter((category): category is LandscapeCategory & { command: string } => Boolean(category.command))
-    .map((category) => ({ name: category.name, command: category.command }))
 }

@@ -127,7 +127,7 @@ describe("the prompt of the reviewer", () => {
       requiredCategories: ["unit", "e2e"],
     })
     expect(prompt).toContain("The machine requires these categories: unit, e2e")
-    expect(prompt).toContain("- `unit`: accepted")
+    expect(prompt).toContain("- `<the category>`: accepted")
     expect(prompt).toContain("rejected")
     expect(prompt).toContain("is skipped silently")
   })

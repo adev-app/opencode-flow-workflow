@@ -9,8 +9,7 @@
 // of the reviewer, and a change whose categories do not run against the
 // preview of the worktree is not merged.
 
-import { requiredCategoriesOf } from "./config.ts"
-import type { FlowConfig, FlowSpec, TestCommand, TestOutcome } from "./types.ts"
+import type { FlowSpec, TestCommand, TestOutcome } from "./types.ts"
 
 /** The category of the tests that do not need a server. */
 export const UNIT_CATEGORY = "unit"
@@ -59,11 +58,6 @@ export function withTestCategoryCriterion(spec: FlowSpec, categories: TestComman
 export function missingCategories(required: string[], categories: TestCommand[]): string[] {
   const present = new Set(categories.map((category) => category.name))
   return required.filter((name) => !present.has(name))
-}
-
-/** The categories that the machine requires, from the configuration. */
-export function requiredCategories(config: FlowConfig): string[] {
-  return requiredCategoriesOf(config)
 }
 
 /**

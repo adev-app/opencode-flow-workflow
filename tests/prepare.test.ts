@@ -131,6 +131,25 @@ describe("the e2e suite of a project", () => {
     expect(usage.usesPreview).toBe(true)
     expect(usage.startsOwnServer).toBe(false)
   })
+
+  it("says that a project without an e2e suite has nothing to decide", () => {
+    const directory = projectWith({
+      "package.json": packageJson({ test: "vitest" }),
+    })
+    const report = prepareProject(directory)
+    expect(report.e2e.file).toBeUndefined()
+    expect(formatPrepareReport(report)).toContain("The project has no e2e suite")
+  })
+
+  it("says that a suite of the preview runs against the preview", () => {
+    const directory = projectWith({
+      "package.json": packageJson({ test: "vitest", "test:e2e": "playwright test" }),
+      "playwright.config.ts": PLAYWRIGHT_WITH_THE_PREVIEW,
+    })
+    const report = prepareProject(directory)
+    expect(report.e2e.usesPreview).toBe(true)
+    expect(formatPrepareReport(report)).toContain("runs against the preview of the worktree")
+  })
 })
 
 describe("the upgrade of an old configuration", () => {
