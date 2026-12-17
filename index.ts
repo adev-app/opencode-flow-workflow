@@ -36,9 +36,23 @@ const flows = new Map<string, FlowRecord>()
  * The sessions that were synced already.
  *
  * The sync of a session runs once: the work of the human and of the other
- * machines is brought in at the start of the session, and not again.
+ * machines is brought in at the start of the session, and not again. The list
+ * never grows without a bound: the server lives longer than a session.
  */
 const syncedSessions = new Set<string>()
+
+/** The number of the sessions that the plugin remembers. */
+const MAX_SYNCED_SESSIONS = 500
+
+/** Remember that a session was synced, and forget the oldest one. */
+function markSynced(sessionID: string): void {
+  syncedSessions.add(sessionID)
+  while (syncedSessions.size > MAX_SYNCED_SESSIONS) {
+    const oldest = syncedSessions.values().next().value
+    if (oldest === undefined) break
+    syncedSessions.delete(oldest)
+  }
+}
 
 function newFlowID(): string {
   const stamp = Date.now().toString(36)
@@ -255,7 +269,7 @@ async function syncSession(
   options: { announce?: boolean } = {},
 ): Promise<SyncReport | undefined> {
   if (!sessionID || syncedSessions.has(sessionID)) return undefined
-  syncedSessions.add(sessionID)
+  markSynced(sessionID)
   try {
     const session = await ctx.session.get({ sessionID })
     const dir = session?.location?.directory ?? ctx.location?.directory
