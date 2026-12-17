@@ -1,5 +1,5 @@
 import { Readable, Writable } from "node:stream"
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
@@ -7,24 +7,47 @@ import { changedKeys, runWizard } from "../wizard.ts"
 import { runShell, type CommandRunner } from "../runner.ts"
 
 /**
- * A machine without Docker.
+ * The answer of the API of GitHub, for the tests.
  *
- * The tests of the plugin never touch Docker: its commands are stubbed, so
- * that the tests need neither Docker nor the network. The other commands
- * run for real: openssl makes the certificate of the machine, and it is a
- * local program.
+ * The tests of the plugin never touch the network: the command of curl is
+ * stubbed, so that the tests need neither the network nor a token.
  */
-const withoutDocker: CommandRunner = async (command, options) => {
-  if (/^(docker|systemctl|service)\s/.test(command)) {
-    return {
-      ok: false,
-      exitCode: 127,
-      output: `${command}: command not found`,
-      timedOut: false,
-    }
-  }
-  return runShell(command, options)
+function githubAnswer(body: string, status = 200, headers: Record<string, string> = {}): string {
+  const lines = ["HTTP/1.1 200 OK", ...Object.entries(headers).map(([key, value]) => `${key}: ${value}`)]
+  return `${lines.join("\r\n")}\r\n\r\n${body}\r\n${status}`
 }
+
+/**
+ * A machine without Docker and without the network.
+ *
+ * The tests of the plugin never touch Docker and never touch the network:
+ * their commands are stubbed, so that the tests need neither Docker nor the
+ * network nor a token. The other commands run for real: openssl makes the
+ * certificate of the machine, and it is a local program.
+ */
+function machineWithout(github = githubAnswer(JSON.stringify({ login: "my-user" }), 200, { "x-oauth-scopes": "repo, read:org" })): CommandRunner {
+  return async (command, options) => {
+    if (/^(docker|systemctl|service)\s/.test(command)) {
+      return {
+        ok: false,
+        exitCode: 127,
+        output: `${command}: command not found`,
+        timedOut: false,
+      }
+    }
+    if (command.startsWith("curl")) {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: github,
+        timedOut: false,
+      }
+    }
+    return runShell(command, options)
+  }
+}
+
+const withoutDockerOrNetwork = machineWithout()
 
 /** A DNS server that knows the domain and points it at the machine. */
 async function resolveDns(server: string, name: string): Promise<string[]> {
@@ -55,7 +78,7 @@ describe("the guided setup of the machine", () => {
     const stateDir = join(directory, "state")
     const projectsRoot = join(directory, "projects")
 
-    const answers = ["local.test", "127.0.0.1", projectsRoot, "443", "80", "secret-password", "y", "n", "n"]
+    const answers = ["local.test", "127.0.0.1", projectsRoot, "443", "80", "secret-password", "", "", "y", "n", "n"]
     const input = Readable.from(answers.map((answer) => `${answer}\n`))
     const { stream, text } = sink()
 
@@ -64,7 +87,7 @@ describe("the guided setup of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir,
-      runner: withoutDocker,
+      runner: withoutDockerOrNetwork,
       resolveDns,
       detectDns: () => undefined,
       machineIps: ["10.10.10.20"],
@@ -98,6 +121,8 @@ describe("the guided setup of the machine", () => {
       "443",
       "80",
       "",
+      "",
+      "",
       "y",
       "n",
       "n",
@@ -110,7 +135,8 @@ describe("the guided setup of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath: join(directory, "flow.json"),
       stateDir: join(directory, "state"),
-      runner: withoutDocker,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
       resolveDns,
       detectDns: () => undefined,
       machineIps: ["10.10.10.20"],
@@ -132,8 +158,8 @@ describe("the guided setup of the machine", () => {
 
     // The first run has no DNS server yet: the wizard asks for the address.
     // The second one has one: the wizard asks whether it is the right one.
-    const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
-    const second = ["", "y", join(directory, "projects"), "443", "80", "", "y", "n", "n"]
+    const first = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "", "", "y", "n", "n"]
+    const second = ["", "y", join(directory, "projects"), "443", "80", "", "", "", "y", "n", "n"]
     for (const answers of [first, second]) {
       const input = Readable.from(answers.map((answer) => `${answer}\n`))
       const { stream } = sink()
@@ -142,7 +168,8 @@ describe("the guided setup of the machine", () => {
         output: stream as unknown as NodeJS.WritableStream,
         configPath,
         stateDir,
-        runner: withoutDocker,
+        hostsPath: join(directory, "gh", "hosts.yml"),
+        runner: withoutDockerOrNetwork,
         resolveDns,
         detectDns: () => undefined,
         machineIps: ["10.10.10.20"],
@@ -171,6 +198,8 @@ describe("the guided setup of the machine", () => {
       "443",
       "80",
       "",
+      "",
+      "",
       "y",
       "n",
       "n",
@@ -183,7 +212,7 @@ describe("the guided setup of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir,
-      runner: withoutDocker,
+      runner: withoutDockerOrNetwork,
       resolveDns,
       detectDns: () => undefined,
       machineIps: ["10.10.10.20"],
@@ -216,6 +245,8 @@ describe("the guided setup of the machine", () => {
       "443",
       "80",
       "",
+      "",
+      "",
       "y",
       "n",
       "n",
@@ -228,6 +259,7 @@ describe("the guided setup of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath: join(directory, "flow.json"),
       stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
       // The DNS server knows nothing about the domain.
       resolveDns: async () => {
         throw new Error("The name does not exist.")
@@ -255,6 +287,8 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "",
+      "",
       "y",
       "n",
       "n",
@@ -267,7 +301,8 @@ describe("the DNS server of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir: join(directory, "state"),
-      runner: withoutDocker,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
       resolveDns,
       detectDns: () => "10.10.10.11",
       machineIps: ["10.10.10.20"],
@@ -292,6 +327,8 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "",
+      "",
       "y",
       "n",
       "n",
@@ -304,7 +341,8 @@ describe("the DNS server of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir: join(directory, "state"),
-      runner: withoutDocker,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
       resolveDns,
       detectDns: () => "10.10.10.11",
       machineIps: ["10.10.10.20"],
@@ -329,6 +367,8 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "",
+      "",
       "y",
       "n",
       "n",
@@ -341,7 +381,8 @@ describe("the DNS server of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir: join(directory, "state"),
-      runner: withoutDocker,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
       resolveDns,
       detectDns: () => "10.10.10.11",
       machineIps: ["10.10.10.20"],
@@ -366,6 +407,8 @@ describe("the DNS server of the machine", () => {
       "443",
       "80",
       "",
+      "",
+      "",
       "y",
       "n",
       "n",
@@ -378,7 +421,8 @@ describe("the DNS server of the machine", () => {
       output: stream as unknown as NodeJS.WritableStream,
       configPath,
       stateDir: join(directory, "state"),
-      runner: withoutDocker,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
       resolveDns,
       detectDns: () => "127.0.0.1",
       machineIps: ["10.10.10.20"],
@@ -387,5 +431,240 @@ describe("the DNS server of the machine", () => {
 
     const config = JSON.parse(readFileSync(configPath, "utf8")) as { setup: { dnsIp?: string } }
     expect(config.setup.dnsIp).toBe("10.10.10.11")
+  })
+})
+
+describe("the token of GitHub", () => {
+  it("asks for the token with a hidden input and writes it into the file of the GitHub CLI", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const hostsPath = join(directory, "gh", "hosts.yml")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "ghp_secret",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath,
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("The GitHub token")
+    // The report names the account of the token, never the token itself.
+    expect(text()).toContain("my-user")
+    expect(text()).not.toContain("ghp_secret")
+
+    const hosts = readFileSync(hostsPath, "utf8")
+    expect(hosts).toContain("github.com:")
+    expect(hosts).toContain("    users:")
+    expect(hosts).toContain("        my-user:")
+    expect(hosts).toContain("            oauth_token: ghp_secret")
+    // The file of the token belongs to the machine alone.
+    expect(statSync(hostsPath).mode & 0o777).toBe(0o600)
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { githubAccount?: string }
+    }
+    expect(config.setup.githubAccount).toBe("my-user")
+  })
+
+  it("replaces the account that is there when the token belongs to another one", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const hostsPath = join(directory, "gh", "hosts.yml")
+    mkdirSync(join(directory, "gh"), { recursive: true })
+    writeFileSync(
+      hostsPath,
+      "github.com:\n    users:\n        old-user:\n            oauth_token: ghp_old\n",
+    )
+    writeFileSync(
+      configPath,
+      JSON.stringify({ setup: { githubAccount: "old-user", projectsRoot: join(directory, "projects") } }),
+    )
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "ghp_secret",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath,
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    // The account of the machine is the one of the new token.
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { githubAccount?: string }
+    }
+    expect(config.setup.githubAccount).toBe("my-user")
+
+    // The entry of the old account stays in the file of the GitHub CLI.
+    const hosts = readFileSync(hostsPath, "utf8")
+    expect(hosts).toContain("old-user:")
+    expect(hosts).toContain("ghp_old")
+    expect(hosts).toContain("my-user:")
+  })
+
+  it("writes the token of an organization under the organizations", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const hostsPath = join(directory, "gh", "hosts.yml")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "gho_secret",
+      "my-org",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath,
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const hosts = readFileSync(hostsPath, "utf8")
+    expect(hosts).toContain("    organizations:")
+    expect(hosts).toContain("        my-org:")
+    expect(hosts).toContain("            oauth_token: gho_secret")
+    expect(hosts).not.toContain("users:")
+
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+      setup: { githubOrganization?: string }
+    }
+    expect(config.setup.githubOrganization).toBe("my-org")
+  })
+
+  it("keeps the token that is there when the answer is empty", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const hostsPath = join(directory, "gh", "hosts.yml")
+    mkdirSync(join(directory, "gh"), { recursive: true })
+    writeFileSync(
+      hostsPath,
+      "github.com:\n    users:\n        my-user:\n            oauth_token: ghp_old\n",
+    )
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath,
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const hosts = readFileSync(hostsPath, "utf8")
+    expect(hosts).toContain("oauth_token: ghp_old")
+    expect(hosts).not.toContain("ghp_new")
+  })
+
+  it("says that a token does not work and writes nothing", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const hostsPath = join(directory, "gh", "hosts.yml")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "ghp_secret",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = Readable.from(answers.map((answer) => `${answer}\n`))
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath,
+      runner: machineWithout(githubAnswer(JSON.stringify({ message: "Bad credentials" }), 401)),
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("did not accept")
+    expect(text()).not.toContain("ghp_secret")
+    expect(existsSync(hostsPath)).toBe(false)
   })
 })

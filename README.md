@@ -75,6 +75,84 @@ The wizard also creates the certificate authority of the machine, puts its
 certificate into the trust store of the machine (when the root user may do
 it), and makes sure that Docker is installed and running.
 
+## GitHub
+
+The machine can work with GitHub. The wizard asks for a token and for the
+organization it belongs to:
+
+```text
+The GitHub token (an empty answer keeps the token that is there):
+The GitHub organization that the token belongs to (an empty answer means the account of the person):
+```
+
+The token is asked with a hidden input, and it goes into the file of the
+GitHub CLI, outside of every repository and outside of the projects:
+
+```yaml
+github.com:
+    users:
+        my-user:
+            oauth_token: <token>
+    organizations:
+        my-org:
+            oauth_token: <token>
+```
+
+The token belongs to the organization when the wizard asks for one, and to the
+account of the person otherwise. The file keeps the mode 0600 and its folder
+keeps the mode 0700. The entries of other accounts stay untouched: the
+plugin writes its own entry and never rewrites what it does not understand.
+
+The token never appears in a command line, in a log, in a report or in a
+prompt. Git gets it through `GIT_ASKPASS`, with a helper that reads it from
+the secret file of the machine. The API of GitHub gets it through
+`curl --netrc-file`, with a file that only the machine can read.
+
+The wizard checks the token against the API of GitHub and reports the account
+or the organization with its permissions, without the token itself. A token
+that does not work is reported as such, and the machine keeps working without
+it. The format of the token is not assumed: a classic token, a fine-grained
+token, a token of an app and a token of an organization are all accepted.
+
+The token of GitHub and the password of the proxy are two secrets of their
+own. Neither is part of the other.
+
+### The tool of GitHub
+
+The tool `flow_github` works with GitHub from the chat:
+
+| Action | What it does |
+| --- | --- |
+| `status` | whether there is a token, which account or organization it belongs to, what the remote of the project is and whether the local branch is behind the remote |
+| `clone` | clones a repository into the folder of the projects, named after the repository unless another name is given |
+| `create` | creates a repository on GitHub, creates the folder of the project, initializes git, writes the flow configuration, the project instructions and the conventions of the project, and makes the first commit |
+| `push` | pushes the branch of the project to its remote |
+| `sync` | fetches the remote and fast-forwards the branch of the project, when the working tree is clean |
+
+A new repository is private, unless the human asks for a public one.
+
+### The push after the merge
+
+The push of the merge is the only automatic action on a remote. It happens
+only when the reviewer approved the change, the merge landed on the base
+branch and the project has a remote. Every other case pushes nothing and
+says why: a conflict, an escalation, a missing review, no remote, no token.
+
+The push never rewrites the history: no force, no tags, and only the base
+branch of the merge.
+
+### The sync at the start of a session
+
+Every new session of the orchestrator looks at the remote of the project and
+fetches the commits that are newer, so that the work of the human and of the
+other machines is local.
+
+The update is a fast-forward and nothing else: no merge, no rebase, no
+rewritten history. A working tree with changes is left alone, and the reason
+is reported. The sync runs once per session, never in a worktree of a task,
+and it never touches the branch of a running task. It stays away while a
+task runs in the project: the task holds the checkout.
+
 ## The previews
 
 The plugin runs a reverse proxy inside the server of OpenCode. Every project
@@ -148,6 +226,11 @@ readiness path answers with a status from 200 to 399 and only then writes the
 route. A preview that answers with 404 or with an error is not ready, and the
 report names the status and the output of its container. A preview that does
 not become ready never blocks the flow.
+
+A project without a web app gets no preview: a project without a build
+script, without a start script and without an output folder has nothing to
+serve. The plugin builds neither an image nor a container for it, and it says
+so in words.
 
 The development preview and its container go when the flow ends. The
 production preview stays and is replaced by the next flow of the project,
@@ -241,6 +324,7 @@ does the same without starting a flow.
 flow/
 ├── index.ts, flow.ts, config.ts, runner.ts, protocol.ts, scaffold.ts, types.ts
 │   the plugin: the state machine of the pipeline
+├── github.ts         GitHub: the token, the API, the clone, the push, the sync
 ├── setup.ts, ca.ts, dns.ts, wizard.ts, wizard-cli.ts
 │   the setup of the machine: the wizard, the certificate authority, Docker
 ├── proxy.ts, proxy-daemon.ts, routes.ts
@@ -313,8 +397,10 @@ Three levels, merged field by field:
 
 The `setup` section of the machine file holds the settings of the machine:
 the domain, the DNS server, the folder of the projects, the ports of the
-proxy and the password of the proxy. The wizard writes them, and it never
-overwrites a key that is already there.
+proxy, the password of the proxy and the account or the organization of
+GitHub that the token belongs to. The wizard writes them, and it never
+overwrites a key that is already there. The token itself never comes into
+the configuration: it lives in the file of the GitHub CLI.
 
 See [docs/plugin.md](docs/plugin.md) for every key.
 

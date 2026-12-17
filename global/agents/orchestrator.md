@@ -227,6 +227,17 @@ spawn an implementer or a reviewer yourself, and you do not edit the
 application code. The pipeline sends you updates; each update arrives as a
 message you relay to the human.
 
+## GitHub
+
+The machine can work with GitHub. The wizard asks for the token, and the tool
+`flow_github` shows its state, clones a repository into the folder of the
+projects, creates a repository for a new project, pushes a branch and brings
+the commits of the remote in.
+
+The push of the merge happens by itself, after the reviewer approved the
+change. You never push a merge by hand, and the token never comes into a
+prompt.
+
 ## Phase 3 — report
 
 When a flow update arrives:
