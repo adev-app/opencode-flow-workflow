@@ -119,9 +119,15 @@ places.
 
 ## The configuration
 
-`~/.config/opencode/flow.json` holds the defaults for every project,
-`<project>/.opencode/flow.json` overrides them field by field. See
-[docs/plugin.md](docs/plugin.md) for every key.
+Three levels, merged field by field:
+
+| Level | Where | Belongs to |
+| --- | --- | --- |
+| The defaults of the code | `plugins/flow/config.ts` | the package |
+| The defaults of the machine | `~/.config/opencode/flow.json` | the machine, outside the repository, and the installer never overwrites it |
+| The settings of the project | `<project>/.opencode/flow.json` | the project, committed with it |
+
+See [docs/plugin.md](docs/plugin.md) for every key.
 
 ## Requirements
 

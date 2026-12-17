@@ -66,8 +66,16 @@ Without the marker the turn is repeated once, then the flow escalates.
 
 ## The configuration
 
-`~/.config/opencode/flow.json` holds the defaults for every project,
-`<project>/.opencode/flow.json` overrides them field by field.
+There are three levels, and they are merged field by field:
+
+| Level | Where | What it is |
+| --- | --- | --- |
+| The defaults of the package | `plugins/flow/config.ts` | The built-in values, the code of the plugin |
+| The defaults of the machine | `~/.config/opencode/flow.json` | The defaults of every project on this machine. It belongs to the machine, not to the repository, and the installer never overwrites it |
+| The settings of the project | `<project>/.opencode/flow.json` | The settings of one project. It belongs in the repository of the project and is committed with it |
+
+The project file wins over the machine file, and the machine file wins over
+the defaults of the code.
 
 ```jsonc
 {

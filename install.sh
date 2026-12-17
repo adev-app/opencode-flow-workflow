@@ -137,12 +137,15 @@ console.log("  merged  opencode.jsonc")
 NODE
 
 # 4. The defaults of the workflow.
+# The flow.json of the machine belongs to the user of the machine once it
+# exists. It is never overwritten, not even with --force, so that a local
+# setting survives every update of the package.
 if [ -f "$PACKAGE_DIR/global/flow.json" ]; then
-  if [ -e "$CONFIG_DIR/flow.json" ] && [ -z "$FORCE" ]; then
-    say "  kept    flow.json"
+  if [ -e "$CONFIG_DIR/flow.json" ]; then
+    say "  kept    flow.json (the file of the machine, yours to change)"
   else
     cp "$PACKAGE_DIR/global/flow.json" "$CONFIG_DIR/flow.json"
-    say "  written flow.json"
+    say "  written flow.json (the defaults, yours to change)"
   fi
 fi
 
