@@ -364,8 +364,11 @@ export type LevelState = {
   key: LevelKey
   /** The name of the level, in plain language. */
   name: string
-  /** True when the level is there. */
-  installed: boolean
+  /**
+   * True when the level is there, and "unknown" when the machine cannot
+   * tell.
+   */
+  installed: boolean | "unknown"
   /** What the machine says about it. */
   detail: string
 }
@@ -404,9 +407,9 @@ export function stateOfLevels(options: {
     {
       key: "browserLibraries",
       name: "the system libraries of the browsers",
-      installed: false,
+      installed: "unknown",
       detail:
-        "The system libraries of the browsers are installed with the command of the vendor. The machine says whether the browser starts.",
+        "The machine cannot tell whether the system libraries are there: the command of the vendor installs them. The browser of the e2e tests starts, or it does not.",
     },
   ]
 }
