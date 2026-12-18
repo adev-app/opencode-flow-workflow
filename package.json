@@ -1,0 +1,20 @@
+{
+  "name": "flow",
+  "private": true,
+  "type": "module",
+  "description": "The plugin that runs the flow workflow inside OpenCode",
+  "scripts": {
+    "start": "node --experimental-strip-types preview-server.ts",
+    "test": "vitest run",
+    "test:unit": "vitest run",
+    "test:e2e": "FLOW_TEST_CATEGORY=e2e vitest run",
+    "test:integration": "FLOW_TEST_CATEGORY=integration vitest run",
+    "test:system": "FLOW_TEST_CATEGORY=system vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}
