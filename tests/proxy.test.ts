@@ -489,6 +489,16 @@ async function freePort(): Promise<number> {
   return port
 }
 
+/** Is the port free right now? */
+async function isPortFree(port: number): Promise<boolean> {
+  const server = createServer()
+  const free = await new Promise<boolean>((resolve) => {
+    server.once("error", () => resolve(false))
+    server.listen(port, () => server.close(() => resolve(true)))
+  })
+  return free
+}
+
 describe("the origin of a WebSocket upgrade", () => {
   it("allows an upgrade without an origin", () => {
     // A client that sends no origin is not a browser.
@@ -669,6 +679,101 @@ describe("the lifecycle of the proxy of the machine", () => {
     expect(proxy.status.httpPort).toBe(8081)
     expect(proxy.status.httpsPort).toBe(8444)
     expect(proxy.handle).toBeUndefined()
+  })
+
+  it("finds the proxy that already answers and starts nothing", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-lifecycle-"))
+    const stateDir = join(directory, "state")
+    const configPath = join(directory, "flow.json")
+    const httpPort = await freePort()
+    const fallbackHttpPort = await freePort()
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          setup: {
+            domain: "local.test",
+            dnsIp: "127.0.0.1",
+            projectsRoot: directory,
+            httpPort,
+            httpsPort: 0,
+            fallbackHttpPort,
+          },
+        },
+        null,
+        2,
+      ),
+    )
+
+    // Another instance of the proxy holds the port of the machine, and no
+    // state of the machine names it: the plugin finds it with the probe.
+    const other = await startProxy({
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      httpPort,
+      httpsPort: 0,
+      routesPath: join(directory, "routes.json"),
+      caCertPath: join(directory, "ca.crt"),
+      leafCertPath: join(directory, "leaf.crt"),
+      leafKeyPath: join(directory, "leaf.key"),
+    })
+    cleanups.push(() => other.close())
+
+    const proxy = await ensureMachineProxy({ stateDir, configPath })
+    // The proxy of the machine was found: nothing was started.
+    expect(proxy.status.running).toBe(true)
+    expect(proxy.status.httpPort).toBe(httpPort)
+    expect(proxy.status.fallback).toBe(false)
+    expect(proxy.external).toBe(true)
+    expect(proxy.handle).toBeUndefined()
+    expect(proxy.status.notes.join(" ")).toContain("already running")
+    // And no instance sits on the fallback port.
+    expect(await isPortFree(fallbackHttpPort)).toBe(true)
+  })
+
+  it("keeps one proxy when the plugin is loaded again and again", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-lifecycle-"))
+    const stateDir = join(directory, "state")
+    const configPath = join(directory, "flow.json")
+    const httpPort = await freePort()
+    const fallbackHttpPort = await freePort()
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          setup: {
+            domain: "local.test",
+            dnsIp: "127.0.0.1",
+            projectsRoot: directory,
+            httpPort,
+            httpsPort: 0,
+            fallbackHttpPort,
+          },
+        },
+        null,
+        2,
+      ),
+    )
+
+    // The installer writes many files and the watcher loads the plugin again
+    // several times in a row. The proxy starts only once per process.
+    let proxy = await ensureMachineProxy({ stateDir, configPath })
+    cleanups.push(() => closeMachineProxy(proxy))
+    expect(proxy.status.httpPort).toBe(httpPort)
+
+    for (let round = 0; round < 3; round += 1) {
+      proxy = await ensureMachineProxy({ stateDir, configPath })
+      expect(proxy.status.running).toBe(true)
+      expect(proxy.status.httpPort).toBe(httpPort)
+      expect(proxy.status.fallback).toBe(false)
+      expect(proxy.status.errors).toEqual([])
+      expect(proxy.status.notes.join(" ")).toContain("already running")
+    }
+
+    // One proxy holds the ports of the machine, and the fallback port is
+    // free: no instance sits on it.
+    expect(await isPortFree(fallbackHttpPort)).toBe(true)
+    expect(readProxyState(stateDir)?.pid).toBe(process.pid)
   })
 })
 
