@@ -1,9 +1,11 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it } from "vitest"
 import {
   PLUGIN_CONFIGURATION,
+  isTheProgramOfTheCommandLine,
   mergeOpencodeConfig,
   parseConfiguration,
 } from "../merge-config.ts"
@@ -137,5 +139,33 @@ describe("the merge of the configuration of OpenCode", () => {
     )
 
     expect(parsed).toEqual({ theme: "dark" })
+  })
+
+  it("reads a configuration with a comment of a block and a trailing comma", () => {
+    const parsed = parseConfiguration(
+      '{\n  /* the theme\n     of the machine */\n  "theme": "dark",\n}\n',
+    )
+
+    expect(parsed).toEqual({ theme: "dark" })
+  })
+
+  it("keeps the characters of a comment that are in a string", () => {
+    const parsed = parseConfiguration('{ "theme": "dark // not a comment", /* x */ "a": 1 }')
+
+    expect(parsed).toEqual({ theme: "dark // not a comment", a: 1 })
+  })
+
+  it("is the program of the command line through a symbolic link", () => {
+    const folder = mkdtempSync(join(tmpdir(), "flow-link-"))
+    folders.push(folder)
+    const moduleUrl = new URL("../merge-config.ts", import.meta.url).href
+    const link = join(folder, "merge-config.ts")
+    symlinkSync(fileURLToPath(moduleUrl), link)
+
+    // The runtime resolves the main module to its real path, and the command
+    // line keeps the path as it was given.
+    expect(isTheProgramOfTheCommandLine(link, moduleUrl)).toBe(true)
+    expect(isTheProgramOfTheCommandLine(join(folder, "other.ts"), moduleUrl)).toBe(false)
+    expect(isTheProgramOfTheCommandLine(undefined, moduleUrl)).toBe(false)
   })
 })

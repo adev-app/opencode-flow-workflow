@@ -446,8 +446,8 @@ node_can_run_typescript() {
   local major minor
   major="$(node -p 'process.versions.node.split(".")[0]')"
   minor="$(node -p 'process.versions.node.split(".")[1]')"
-  [ "$major" -gt 23 ] && return 0
-  [ "$major" -eq 23 ] && [ "$minor" -ge 6 ] && return 0
+  [ "$major" -gt 22 ] && return 0
+  [ "$major" -eq 22 ] && [ "$minor" -ge 6 ] && return 0
   return 1
 }
 
@@ -475,7 +475,18 @@ find_runtime() {
   fi
   if command -v deno >/dev/null 2>&1; then
     RUNTIME="deno"
-    RUNTIME_ARGS=(run --allow-read --allow-write --allow-env --allow-run)
+    # The wizard needs more than the files of the machine: the addresses of
+    # the machine come from the system (sys) and the name resolution asks the
+    # DNS server of the machine (net).
+    RUNTIME_ARGS=(
+      run
+      --allow-read
+      --allow-write
+      --allow-env
+      --allow-run
+      --allow-net
+      --allow-sys
+    )
     return 0
   fi
   if command -v npx >/dev/null 2>&1; then
@@ -553,6 +564,10 @@ if ! find_runtime; then
   say "This machine has no runtime for the TypeScript of the plugin:"
   say "bun, node 22.6 or newer, deno, or npx with tsx."
   if ask_about_node && install_node_official; then
+    # The script of Node puts the binary into /usr/local/bin, and that folder
+    # is not on the PATH of every machine.
+    PATH="/usr/local/bin:$PATH"
+    export PATH
     # The runtime of the machine may be the node that was just installed.
     find_runtime || RUNTIME=""
   fi

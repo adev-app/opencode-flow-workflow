@@ -166,7 +166,7 @@ configuration with `bun` and starts the wizard with `bun`.
 | --- | --- |
 | `bun` | `bun run <file>` |
 | Node 22.6 or newer | `node --experimental-strip-types <file>`, and `node <file>` on the versions that understand TypeScript without the flag |
-| `deno` | `deno run --allow-read --allow-write --allow-env --allow-run <file>` |
+| `deno` | `deno run --allow-read --allow-write --allow-env --allow-run --allow-net --allow-sys <file>` |
 | `npx` | `npx -y tsx <file>` — `tsx` comes from the network |
 
 A machine without a runtime is asked whether it may install Node with the
@@ -211,11 +211,13 @@ machine.
 
 The merge never replaces the configuration:
 
-- the keys that are already there stay, and the rules of the plugin come after
-  them,
-- the rules are compared by their content, so that a second run does not write
-  the same rule twice,
-- a file that cannot be parsed is left alone,
+- the keys that are already there stay,
+- the rules of the plugin come first, and the rules that are already there
+  come after them. A rule that is there already is not written twice,
+- the file is JSON with comments: the comments of a line, the comments of a
+  block and the commas that come before a closing bracket are read,
+- a file that cannot be parsed is left alone, and the message says that the
+  plugin was not configured,
 - a second run changes nothing.
 
 The repository is a constant of the script, and the environment variable

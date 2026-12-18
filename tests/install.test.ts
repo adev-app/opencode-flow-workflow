@@ -156,14 +156,15 @@ exit 0
 `
 
 /**
- * The stub of id: the machine of the test is not the root user.
+ * The stub of id: the machine of the test is the root user.
  *
- * The official script of Node needs the root user, and the installer never
- * calls sudo.
+ * The user id decides whether the official script of Node may run, and the
+ * test does not depend on the user that runs it: the machine of the test is
+ * the root user, and the machine that is not the root user says so.
  */
 const ID_STUB = `#!/bin/sh
 # The stub of id for the tests of the installer.
-printf '1000\\n'
+printf '%s\\n' "\${FLOW_INSTALL_UID:-0}"
 exit 0
 `
 
@@ -258,11 +259,12 @@ function machineWith(
     writeFileSync(npx, NPX_STUB)
     chmodSync(npx, 0o755)
   }
-  if (options.notRoot) {
-    const id = join(bin, "id")
-    writeFileSync(id, ID_STUB)
-    chmodSync(id, 0o755)
-  }
+  // The user id of the machine of the test: the root user, so that the
+  // official script of Node may run. The machine that is not the root user
+  // says so, and the test does not depend on the user that runs it.
+  const id = join(bin, "id")
+  writeFileSync(id, ID_STUB)
+  chmodSync(id, 0o755)
   const hostsPath = join(dir, ".config", "gh", "hosts.yml")
   mkdirSync(join(dir, ".config", "gh"), { recursive: true })
   if (options.token) {
@@ -389,6 +391,8 @@ function environment(machine: Machine, extra: Record<string, string> = {}): Reco
     FLOW_INSTALL_NODE_BIN: machine.bin,
     ...(machine.gitFails ? { FLOW_INSTALL_GIT_FAILS: "always" } : {}),
     ...(machine.archiveFails ? { FLOW_INSTALL_ARCHIVE_FAILS: "always" } : {}),
+    // The user id of the machine of the test.
+    FLOW_INSTALL_UID: machine.notRoot ? "1000" : "0",
     ...extra,
   }
 }
@@ -758,6 +762,10 @@ describe("the runtime of the plugin", () => {
     expect(log).toMatch(/deno run .*merge-config\.ts/)
     // And the wizard runs with it too.
     expect(log).toMatch(/deno run .*wizard-cli\.ts/)
+    // The wizard needs the addresses of the machine (sys) and the name
+    // resolution of the machine (net): deno asks for both.
+    expect(log).toMatch(/deno run .*--allow-sys/)
+    expect(log).toMatch(/deno run .*--allow-net/)
   })
 
   it("merges the configuration with the node of the machine", async () => {
