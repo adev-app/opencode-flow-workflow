@@ -62,4 +62,38 @@ describe("the preview of the worktree", () => {
     // the machine.
     expect(peer?.checkIssued(certificate!)).toBe(true)
   })
+
+  it("serves the installer that the human downloads", async () => {
+    const answer = await askPreview("/install.sh")
+    expect(answer.status).toBe(200)
+    // The command of the installation is in the script.
+    expect(answer.body).toContain(
+      "https://raw.githubusercontent.com/adev-app/opencode-flow-workflow/main/install.sh",
+    )
+    // And the repository that the script downloads when it runs from a pipe.
+    expect(answer.body).toContain("https://github.com/adev-app/opencode-flow-workflow.git")
+    expect(answer.body).toContain("git clone --depth 1")
+  })
+
+  it("names the levels of the installation of the machine", async () => {
+    const answer = await askPreview("/installation")
+    expect(answer.status).toBe(200)
+    const parsed = JSON.parse(answer.body) as {
+      levels: { key: string; name: string; installed: boolean; detail: string }[]
+    }
+    // Every level of the installation is named, and the machine says where
+    // it would put it.
+    expect(parsed.levels.map((level) => level.key)).toEqual([
+      "packageDependencies",
+      "browsers",
+      "browserLibraries",
+    ])
+    for (const level of parsed.levels) {
+      expect(level.name.length).toBeGreaterThan(5)
+      expect(level.detail.length).toBeGreaterThan(5)
+    }
+    // The browsers of the e2e tests live in the cache of the machine.
+    const browsers = parsed.levels.find((level) => level.key === "browsers")
+    expect(browsers?.detail).toContain("ms-playwright")
+  })
 })

@@ -55,3 +55,48 @@ describe("the handover of the ports of the proxy", () => {
     expect(report.fallback).toBe(false)
   })
 })
+
+/** What the preview reports about the proxy of the machine. */
+type MachineProxy = {
+  /** The port of the machine. */
+  machinePort: number
+  /** The fallback port of the machine. */
+  fallbackPort: number
+  /** The port that the next instance of the plugin holds. */
+  proxyPort: number
+  /** True when the next instance holds the port of the machine. */
+  samePort: boolean
+  /** True when the next instance found the proxy that was already there. */
+  alreadyRunning: boolean
+  /** True when the next instance had to take the fallback port. */
+  fallback: boolean
+  /** True when no instance sits on the fallback port. */
+  fallbackPortFree: boolean
+  /** True when the proxy of the machine runs in another process. */
+  external: boolean
+}
+
+/** The proxy of the machine, as the preview of the worktree sees it. */
+async function machineProxy(): Promise<MachineProxy> {
+  const answer = await askPreview("/proxy", { method: "POST" })
+  if (answer.status !== 200) {
+    throw new Error(
+      `The preview of the worktree answered with the status ${answer.status} on the proxy of the machine.`,
+    )
+  }
+  return JSON.parse(answer.body) as MachineProxy
+}
+
+describe("the proxy of the machine", () => {
+  it("starts only once, and it finds the proxy that is already there", async () => {
+    const report = await machineProxy()
+    // The next instance of the plugin finds the proxy that answers on the
+    // port of the machine: it starts nothing.
+    expect(report.alreadyRunning).toBe(true)
+    expect(report.samePort).toBe(true)
+    expect(report.proxyPort).toBe(report.machinePort)
+    // And no instance sits on the fallback port.
+    expect(report.fallback).toBe(false)
+    expect(report.fallbackPortFree).toBe(true)
+  })
+})

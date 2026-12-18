@@ -12,10 +12,12 @@
 
 import { Agent, createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http"
 import { createServer as createNetServer } from "node:net"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { addTools } from "./index.ts"
-import { startProxy } from "./proxy.ts"
+import { stateOfLevels } from "./levels.ts"
+import { closeMachineProxy, ensureMachineProxy, startProxy } from "./proxy.ts"
 
 /** One tool of the plugin, as the server of OpenCode receives it. */
 type PluginTool = {
@@ -145,6 +147,78 @@ function isPortFree(port: number): Promise<boolean> {
   })
 }
 
+/** A port that nothing listens on right now. */
+async function freePort(): Promise<number> {
+  const probe = createNetServer()
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve))
+  const address = probe.address()
+  const port = typeof address === "object" && address ? address.port : 0
+  await new Promise<void>((resolve) => probe.close(() => resolve()))
+  return port
+}
+
+/**
+ * The proxy of the machine, found by the next instance of the plugin.
+ *
+ * The installer writes many files and the watcher loads the plugin again
+ * several times in a row. The proxy of the machine starts only once per
+ * process: the next instance finds the proxy that answers on the ports of
+ * the machine, it starts nothing, and no instance sits on the fallback
+ * ports.
+ */
+async function proxyOfTheMachine(): Promise<Record<string, unknown>> {
+  const directory = mkdtempSync(join(tmpdir(), "flow-preview-machine-"))
+  const stateDir = join(directory, "state")
+  const configPath = join(directory, "flow.json")
+  const httpPort = await freePort()
+  const fallbackHttpPort = await freePort()
+  writeFileSync(
+    configPath,
+    JSON.stringify(
+      {
+        setup: {
+          domain: "preview.local",
+          dnsIp: "127.0.0.1",
+          projectsRoot: directory,
+          httpPort,
+          httpsPort: 0,
+          fallbackHttpPort,
+        },
+      },
+      null,
+      2,
+    ),
+  )
+
+  // The proxy that holds the port of the machine, as another instance of the
+  // plugin left it.
+  const running = await startProxy({
+    domain: "preview.local",
+    devDomain: "dev.preview.local",
+    httpPort,
+    httpsPort: 0,
+    routesPath: join(directory, "routes.json"),
+    caCertPath: join(directory, "ca.crt"),
+    leafCertPath: join(directory, "leaf.crt"),
+    leafKeyPath: join(directory, "leaf.key"),
+  })
+
+  const next = await ensureMachineProxy({ stateDir, configPath })
+  const report = {
+    machinePort: httpPort,
+    fallbackPort: fallbackHttpPort,
+    proxyPort: next.status.httpPort ?? 0,
+    samePort: next.status.httpPort === httpPort,
+    alreadyRunning: next.status.notes.join(" ").includes("already running"),
+    fallback: next.status.fallback,
+    fallbackPortFree: await isPortFree(fallbackHttpPort),
+    external: next.external,
+  }
+  await closeMachineProxy(next)
+  await running.close()
+  return report
+}
+
 /**
  * The handover of the ports of the proxy, as the machine of the plugin does it.
  *
@@ -217,6 +291,30 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
   if (path === "/health") {
     json(response, 200, { ok: true, tools: tools.length })
+    return
+  }
+  if (path === "/install.sh") {
+    // The installer of the worktree: the file that the human downloads.
+    try {
+      const script = readFileSync(join(process.cwd(), "install.sh"), "utf8")
+      response.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Length": Buffer.byteLength(script),
+        "Cache-Control": "no-store",
+      })
+      response.end(script)
+    } catch (error) {
+      json(response, 500, { error: error instanceof Error ? error.message : String(error) })
+    }
+    return
+  }
+  if (path === "/installation") {
+    // The levels of the installation of the machine, as the machine sees them.
+    json(response, 200, { levels: stateOfLevels() })
+    return
+  }
+  if (path === "/proxy" && request.method === "POST") {
+    json(response, 200, await proxyOfTheMachine())
     return
   }
   if (path === "/tool" && request.method === "POST") {
