@@ -756,6 +756,25 @@ when the project names a framework (`next`, `vite`, `nuxt`, `astro`). A
 guess would keep the preview of a project that starts empty on the wrong
 stack for ever.
 
+### The preview of the plugin
+
+The plugin is a package that runs inside the server of OpenCode: it has no
+web app of its own, and it needs a preview of its own for the tests of the
+categories of the machine. `preview-server.ts` is that preview: it is the
+start script of the package, and it serves the surface of the plugin.
+
+| Path | What it serves |
+| --- | --- |
+| `/` | the page of the plugin and the tools it adds |
+| `/tools` | the tools of the plugin, with their description and their input |
+| `/health` | the state of the preview |
+| `/tool` | the answer of a tool of the plugin, when it is asked with `POST` |
+| `/handover` | the handover of the ports of the proxy, when it is asked with `POST` |
+
+The preview answers with the code of the worktree: the container of the
+preview is built from it. The tests of the categories run against it, and
+they read its URL from `FLOW_DEV_URL`.
+
 ### The stacks
 
 | Stack | How it is recognized | The build | The server |
@@ -845,8 +864,9 @@ port of the machine.
 | `ca.<domain>` | the page that says how to install the certificate of the machine |
 | `opencode.<domain>` | the web UI of OpenCode, when the machine serves it |
 
-- When a privileged port cannot be bound, the proxy takes the fallback port
-  and says so, instead of staying silent.
+- When a privileged port cannot be bound, the proxy waits for it and takes it
+  over. It only takes the fallback port when the port of the machine stays
+  busy, and it says so, instead of staying silent.
 - An unknown host gets a page that names the routes that are known. A
   preview that does not answer gets a page that says so. The proxy never
   waits without an answer.
@@ -863,12 +883,20 @@ The machine has one proxy, and it holds the ports of the machine.
 - The setup of the plugin returns a cleanup. The API of OpenCode calls it
   when the plugin is unloaded, and it closes the proxy. A reload never
   leaves a second proxy behind.
+- The close of the proxy ends the open connections instead of waiting for
+  them. The listening socket is free the moment the proxy stops, so that the
+  next copy of the plugin can take the ports of the machine.
 - The registry of the proxy lives on the global object of the process. A
   copy of the plugin that is loaded again closes the proxy of the copy
   before it, even when the module is evaluated again.
+- A copy of the plugin that finds the port of the machine busy waits for it
+  and takes it over: a reload of the plugin is not a failure of the machine.
+  The notes of the status say that the port was taken over.
 - The state of the proxy is written in `proxy.json`, in the state directory
   of the machine. A proxy of another process is adopted instead of a second
-  one being started on the same ports.
+  one being started on the same ports. The state names the proxy that holds
+  the ports of the machine: an instance that had to take the fallback ports
+  does not overwrite it.
 - The proxy starts as soon as the setup of the machine is complete: after a
   `flow_setup` and after the wizard, without a reload of the plugin. The
   wizard starts it in a process of its own, because the wizard is a program
@@ -876,7 +904,9 @@ The machine has one proxy, and it holds the ports of the machine.
 - While the setup of the machine is incomplete, the proxy does not start and
   the reason is reported.
 - The tool `flow_preview` reports the proxy that really runs, with the ports
-  it really uses and the reason when a port could not be bound.
+  it really uses and the reason when a port could not be bound. The status
+  asks the ports of the machine which one answers, so it never says that the
+  proxy does not run while the proxy answers.
 
 ### The auth
 

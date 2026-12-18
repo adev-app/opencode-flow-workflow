@@ -10,6 +10,9 @@ behind the runtime of the binary.
 ```bash
 npm install           # install the dev dependencies
 npm test              # the unit tests (vitest)
+npm run test:e2e      # the end to end tests, against the preview of the worktree
+npm run test:integration
+npm run test:system
 npm run typecheck     # the type check (tsc --noEmit)
 ```
 
@@ -37,6 +40,7 @@ hidden.ts     the hidden input of the secrets of the wizard
 proxy.ts      the reverse proxy of the previews
 proxy-daemon.ts the proxy of the machine, in a process of its own
 preview.ts    the runtime of the previews: the stack, the image, the container
+preview-server.ts the preview of the plugin: the tools and the lifecycle
 routes.ts     the registry of the previews
 webui.ts      the web UI of OpenCode: the route and the credentials
 types.ts      the shared types
