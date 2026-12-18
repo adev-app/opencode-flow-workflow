@@ -413,6 +413,24 @@ After the merge, the pipeline builds the project of the base checkout,
 starts the production preview and reports its URL. A failure of the
 production preview is reported, but it never blocks the merge.
 
+## The review
+
+The reviewer reads the report of the implementer, the diff, the test results
+and the preview of the worktree, and ends its answer with one of two
+verdicts:
+
+- `<!--FLOW:VERDICT:APPROVED-->` — the change is approved and the merge
+  proceeds.
+- `<!--FLOW:VERDICT:CHANGES_REQUESTED-->` — the reviewer requests changes.
+  The findings of the reviewer, as they are, go back to the implementer as
+  the prompt of a fix round, and the reviewer reviews the answer in the same
+  session.
+
+The loop ends when the reviewer approves, or it escalates when the limit of
+the review rounds is reached. An answer without a verdict marker is asked
+again once, naming both markers; when the reviewer still writes no verdict,
+the flow escalates.
+
 ## The rules of the tests
 
 The categories of the tests are a **rule of the machine** and not a wish of a
@@ -427,17 +445,18 @@ project of the machine has:
 ```
 
 The wizard shows them and lets the human change them. A machine that requires
-nothing at all holds an empty list, and the rule of the categories is off.
+nothing at all holds an empty list, and the rule of the categories is off:
+no criterion, no verdict per category and no block.
 
-A project with more than the category `unit` gets the **criterion of the
-categories** in the spec of the task:
+A machine that requires at least one category appends the **criterion of the
+categories** to the spec of the task:
 
-> The tests of every category of the project (unit, e2e) exist, run against
-> the preview of the worktree (the local domain of the machine, the URL in
-> `FLOW_DEV_URL`) and are meaningful: they check the behaviour of the project,
-> they are not empty, they are not skipped silently and they do not only check
-> that the process starts.
+> The tests of every category that the machine requires (unit, e2e, integration, system) exist, run against the preview of the worktree (the local domain of the machine, the URL in `FLOW_DEV_URL`) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts. The categories that the project does not have yet (integration, system) are built.
 
+The criterion is built from the categories that the machine requires, not
+from the ones the project happens to have: a required category that the
+project does not have yet is named in the criterion and on the checklist of
+the reviewer, and the reviewer rejects the task when it is still missing.
 The criterion stands in the prompt of the implementer and on the checklist of
 the reviewer, and it **blocks the merge**: a category that the reviewer
 rejects goes back to the implementer, even when the reviewer approves the
@@ -482,9 +501,17 @@ configuration of the flow into it:
 - the **checks** from the scripts that the project has
 - the **override of the preview** from the stack of the project
 
-The landscape knows the categories from the scripts and from the folders of the
-tests. A project with a playwright configuration and an `e2e` folder has the
-category `e2e`, even when it names no script for it.
+The landscape knows the categories from the scripts, from the folders of the
+tests and from the configuration files of its frameworks. A project with a
+playwright configuration and an `e2e` folder has the category `e2e`, even
+when it names no script for it; a generic folder without a script or a
+configuration file that names it is not taken for the unit category.
+
+The report about the e2e suite is decided by the presence of a configuration
+file of the suite and not only by the category: a project whose suite lives
+in a `tests/` folder with a playwright configuration is reported, even when
+it names no script for it, with the file and the line that decide it and
+with what the implementer has to change.
 
 The tool never overwrites a value that the human has set, it keeps the keys
 that it does not know, and it reports every change as a difference that can be

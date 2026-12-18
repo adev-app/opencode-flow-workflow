@@ -102,13 +102,24 @@ run against `FLOW_DEV_URL`.
 ## The markers
 
 The pipeline counts a turn as finished only when the worker wrote its marker.
-Without the marker the turn is repeated once, then the flow escalates.
+Without the marker the turn is repeated once, and the question names every
+marker that the worker may end its answer with; when it still wrote none, the
+flow escalates.
 
 | Worker | Marker |
 | --- | --- |
 | implementer | `<!--FLOW:IMPLEMENTATION_REPORT-->` |
 | reviewer, approved | `<!--FLOW:VERDICT:APPROVED-->` |
 | reviewer, changes | `<!--FLOW:VERDICT:CHANGES_REQUESTED-->` |
+
+The reviewer has two verdicts, and the pipeline reads both of them:
+
+- `<!--FLOW:VERDICT:APPROVED-->` approves the change and the merge proceeds.
+- `<!--FLOW:VERDICT:CHANGES_REQUESTED-->` requests changes: the findings of
+  the reviewer, as they are, go back to the implementer as the prompt of a
+  fix round, and the reviewer reviews the answer in the same session. The
+  loop ends when the reviewer approves or when the limit of the review rounds
+  is reached.
 
 ## The configuration
 
@@ -230,13 +241,17 @@ project. The configuration of the machine holds them in
 
 ### The criterion of the categories
 
-A project with more than the category `unit` gets the criterion of the
-categories in the spec of the task:
+A machine that requires at least one category appends the criterion of the
+categories to the spec of the task:
 
 ```text
-The tests of every category of the project (unit, e2e) exist, run against the preview of the worktree (the local domain of the machine, the URL in FLOW_DEV_URL) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts.
+The tests of every category that the machine requires (unit, e2e, integration, system) exist, run against the preview of the worktree (the local domain of the machine, the URL in FLOW_DEV_URL) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts. The categories that the project does not have yet (integration, system) are built.
 ```
 
+- The criterion is built from the categories that the machine requires, not
+  from the ones the project happens to have: a required category that the
+  project does not have yet is named in the criterion and on the checklist of
+  the reviewer, and the reviewer rejects the task when it is still missing.
 - The criterion is appended once, and a task that comes back from the reviewer
   keeps it.
 - It stands in the prompt of the implementer and on the checklist of the
@@ -244,6 +259,8 @@ The tests of every category of the project (unit, e2e) exist, run against the pr
 - It blocks the merge: the reviewer names every category with its result, and
   a category that the reviewer rejects goes back to the implementer, even when
   the reviewer approves the change in the end.
+- An empty list of required categories switches the rule off: no criterion,
+  no verdict per category and no block.
 
 The reviewer writes one line for every category:
 
@@ -299,21 +316,29 @@ that shape in one guided step.
 
 ### The test landscape
 
-The categories come from the scripts of the project and from the folders of
-its tests:
+The categories come from the scripts of the project, from the folders of its
+tests and from the configuration files of its frameworks:
 
 | Category | How it is found |
 | --- | --- |
-| `unit` | the script `test:unit`, the script `test`, or a folder of tests |
-| `e2e` | the script `test:e2e`, or a folder `e2e/` with a playwright or a cypress configuration |
+| `unit` | the script `test:unit`, the script `test`, a folder that names it (`unit/`, `test/unit/`, `tests/unit/`, `__tests__/`, `src/__tests__/`), or a generic folder (`test/`, `tests/`, `spec/`) together with a configuration file of a unit framework (`vitest.config.*`, `jest.config.*`) |
+| `e2e` | the script `test:e2e`, a folder of its own (`e2e/`, `test/e2e/`, `tests/e2e/`, `playwright/`, `cypress/e2e/`), or a configuration file of its own (`playwright.config.*`, `cypress.config.*`), even when the suite lives in `tests/` and the project names no script for it |
 | `integration` | the script `test:integration`, or a folder `integration/` |
 | `system` | the script `test:system`, or a folder `system/` |
 
-A project with a playwright configuration and an `e2e` folder has the
-category `e2e`, even when it names no script for it. The command of such a
-category comes from its framework (`npx playwright test`), and a category
-without a framework has no command: the tool says that the project needs a
-script for it.
+A generic folder alone does not say that the project has unit tests: a
+project with a `tests/` folder and a playwright configuration holds an e2e
+suite, not unit tests, unless a unit configuration file names it as well. A
+project with a playwright configuration and an `e2e` folder has the category
+`e2e`, even when it names no script for it. The command of such a category
+comes from its framework (`npx playwright test`), and a category without a
+framework has no command: the tool says that the project needs a script for
+it.
+
+The e2e report of the migration is decided by the presence of a configuration
+file of an e2e suite and not only by the category: a project whose suite
+lives in `tests/` with a playwright configuration is reported with the file
+and the line that decide it, and with what the implementer has to change.
 
 ### The upgrade of an old configuration
 
