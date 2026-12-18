@@ -86,6 +86,11 @@ empty, that is skipped silently or that only checks that the process starts
 does not count. When a category cannot be built, the report of the implementer
 says so with the reason.
 
+A task of this project names no test command in its spec. The four categories
+above then run against the preview of the worktree. A test command in the spec
+replaces them with a single one, and the three categories that need the
+preview do not run at all.
+
 ## The design line
 
 - The components of this repository are the design system. If a component for the function exists, extend it. Never write a second one.
