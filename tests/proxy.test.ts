@@ -563,6 +563,58 @@ describe("the lifecycle of the proxy of the machine", () => {
     expect(afterClose).toBeUndefined()
     await expect(ask(httpPort, "my-app.local.test")).rejects.toThrow()
   })
+  it("keeps the ports of the machine after several reloads of the plugin", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-lifecycle-"))
+    const stateDir = join(directory, "state")
+    const configPath = join(directory, "flow.json")
+    const httpPort = await freePort()
+    const fallbackHttpPort = await freePort()
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          setup: {
+            domain: "local.test",
+            dnsIp: "127.0.0.1",
+            projectsRoot: directory,
+            httpPort,
+            httpsPort: 0,
+            fallbackHttpPort,
+          },
+        },
+        null,
+        2,
+      ),
+    )
+
+    // The installer of the plugin writes many files and the watcher loads
+    // the plugin again several times in a row.
+    let proxy = await ensureMachineProxy({ stateDir, configPath })
+    cleanups.push(() => closeMachineProxy(proxy))
+    expect(proxy.status.httpPort).toBe(httpPort)
+
+    for (let round = 0; round < 3; round += 1) {
+      proxy = await ensureMachineProxy({ stateDir, configPath })
+      expect(proxy.status.running).toBe(true)
+      expect(proxy.status.httpPort).toBe(httpPort)
+      expect(proxy.status.fallback).toBe(false)
+      expect(proxy.status.errors).toEqual([])
+    }
+
+    // One proxy runs, it holds the ports of the machine, and the state of
+    // the machine names it.
+    const answer = await ask(httpPort, "my-app.local.test")
+    expect(answer.status).toBe(404)
+    expect(readProxyState(stateDir)?.pid).toBe(process.pid)
+    expect(readProxyState(stateDir)?.httpPort).toBe(httpPort)
+
+    // The status of the machine names the ports of the machine.
+    const status = await machineProxyStatus({ stateDir, configPath })
+    expect(status?.running).toBe(true)
+    expect(status?.httpPort).toBe(httpPort)
+    expect(status?.fallback).toBe(false)
+  })
+
   it("does not start the proxy while the setup of the machine is incomplete", async () => {
     const directory = mkdtempSync(join(tmpdir(), "flow-lifecycle-"))
     const configPath = join(directory, "flow.json")
