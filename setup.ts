@@ -1011,6 +1011,44 @@ export async function runMachineSetup(
     )
   }
 
+  // 3. The levels of the installation. The machine needs the npm
+  //    dependencies of the installed copy of the plugin, the browsers of the
+  //    e2e tests and the system libraries of those browsers. Every level is
+  //    asked for on its own, and the report names what was done, what was
+  //    kept and what could not be done.
+  //
+  //    The levels do not need the settings of the machine: they are part of
+  //    the installation of the package, and they run even when the setup of
+  //    the machine is not complete yet.
+  for (const level of INSTALLATION_LEVELS) {
+    const consent = LEVEL_CONSENTS[level.key]
+    if (!(await allowed(consent))) {
+      report.skipped.push(
+        outcome(
+          level.name,
+          true,
+          `${level.name} were not installed, because the step was not confirmed. ${level.purpose}.`,
+        ),
+      )
+      continue
+    }
+    const result = await installLevel(level.key, {
+      ...(options.packageDir ? { packageDir: options.packageDir } : {}),
+      ...(options.browsersCacheDir ? { cacheDir: options.browsersCacheDir } : {}),
+      ...(options.uid !== undefined ? { uid: options.uid } : {}),
+      runner,
+    })
+    if (!result.ok) {
+      report.failed.push(outcome(level.name, false, result.detail))
+      continue
+    }
+    if (result.changed) {
+      report.done.push(outcome(level.name, true, result.detail))
+    } else {
+      report.skipped.push(outcome(level.name, true, result.detail))
+    }
+  }
+
   const domain = merge.setup.domain
   const devDomain = devDomainOf(domain ?? "", merge.setup.devDomain)
   const projectsRoot = merge.setup.projectsRoot
@@ -1021,13 +1059,13 @@ export async function runMachineSetup(
     return report
   }
 
-  // 2b. The web UI of OpenCode. It is a route of the proxy, not a preview:
+  // 4. The web UI of OpenCode. It is a route of the proxy, not a preview:
   // no container, no image and no build.
   const webUi = webUiOutcomes(merge.setup, domain, merge.removed)
   report.done.push(...webUi.done)
   report.skipped.push(...webUi.skipped)
 
-  // 3. The certificate authority of the machine.
+  // 5. The certificate authority of the machine.
   try {
     const authority = await ensureCertificateAuthority({
       dir: join(stateDir, CA_DIR),
@@ -1053,7 +1091,7 @@ export async function runMachineSetup(
       )
     }
 
-    // 4. The trust store of the machine.
+    // 6. The trust store of the machine.
     if (await allowed("installTrustStore")) {
       const trust = await installTrustedCertificate({
         certPath: authority.paths.caCert,
@@ -1095,7 +1133,7 @@ export async function runMachineSetup(
     )
   }
 
-  // 5. Docker.
+  // 7. Docker.
   const docker = await detectDocker(runner)
   let dockerRunning = docker.running
   if (!docker.installed) {
@@ -1134,41 +1172,7 @@ export async function runMachineSetup(
     report.skipped.push(outcome("docker", true, docker.detail))
   }
 
-  // 6. The levels of the installation. The machine needs the npm
-  //    dependencies of the installed copy of the plugin, the browsers of the
-  //    e2e tests and the system libraries of those browsers. Every level is
-  //    asked for on its own, and the report names what was done, what was
-  //    kept and what could not be done.
-  for (const level of INSTALLATION_LEVELS) {
-    const consent = LEVEL_CONSENTS[level.key]
-    if (!(await allowed(consent))) {
-      report.skipped.push(
-        outcome(
-          level.name,
-          true,
-          `${level.name} were not installed, because the step was not confirmed. ${level.purpose}.`,
-        ),
-      )
-      continue
-    }
-    const result = await installLevel(level.key, {
-      ...(options.packageDir ? { packageDir: options.packageDir } : {}),
-      ...(options.browsersCacheDir ? { cacheDir: options.browsersCacheDir } : {}),
-      ...(options.uid !== undefined ? { uid: options.uid } : {}),
-      runner,
-    })
-    if (!result.ok) {
-      report.failed.push(outcome(level.name, false, result.detail))
-      continue
-    }
-    if (result.changed) {
-      report.done.push(outcome(level.name, true, result.detail))
-    } else {
-      report.skipped.push(outcome(level.name, true, result.detail))
-    }
-  }
-
-  // 7. The folder of the projects.
+  // 8. The folder of the projects.
   if (projectsRoot) {
     try {
       mkdirSync(projectsRoot, { recursive: true })
@@ -1184,7 +1188,7 @@ export async function runMachineSetup(
     }
   }
 
-  // 8. The Docker network of the previews.
+  // 9. The Docker network of the previews.
   if (dockerRunning) {
     const network = await ensureDockerNetwork(dockerNetwork, runner)
     if (!network.ok) {
@@ -1196,7 +1200,7 @@ export async function runMachineSetup(
     }
   }
 
-  // 9. The local DNS. The previews are only reachable by their hostname
+  // 10. The local DNS. The previews are only reachable by their hostname
   // when the DNS of the machine points those names at the machine.
   const dnsIp = merge.setup.dnsIp
   if (domain && dnsIp) {

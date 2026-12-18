@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 import { runCommand } from "../runner.ts"
 
 /**
@@ -13,6 +13,16 @@ import { runCommand } from "../runner.ts"
  * in it.
  */
 
+/** The machines of the tests. They go away with the tests. */
+const machines: string[] = []
+
+afterEach(() => {
+  while (machines.length > 0) {
+    const dir = machines.pop()
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 /** The repository of the installer. It is a constant of the script. */
 const REPOSITORY = "https://github.com/adev-app/opencode-flow-workflow.git"
 
@@ -21,13 +31,12 @@ const GIT_STUB = `#!/bin/sh
 # The stub of git for the tests of the installer.
 printf 'git %s\\n' "$*" >> "$FLOW_INSTALL_LOG"
 printf 'askpass=%s\\n' "\${GIT_ASKPASS:-}" >> "$FLOW_INSTALL_LOG"
-if [ "\${FLOW_INSTALL_GIT_FAILS:-}" = "yes" ] && [ ! -f "$FLOW_INSTALL_LOG.failed" ]; then
-  touch "$FLOW_INSTALL_LOG.failed"
-  echo "fatal: the repository is private" >&2
-  exit 128
-fi
 if [ -n "\${GIT_ASKPASS:-}" ]; then
   printf 'token=%s\\n' "$("$GIT_ASKPASS" 'Password for https://github.com')" >> "$FLOW_INSTALL_TOKEN_LOG"
+fi
+if [ "\${FLOW_INSTALL_GIT_FAILS:-}" = "always" ]; then
+  echo "fatal: the repository is private" >&2
+  exit 128
 fi
 if [ "$1" = "clone" ]; then
   target=""
@@ -51,7 +60,7 @@ exit 0
 type Machine = {
   /** The folder of the machine. */
   dir: string
-  /** True when the first clone of the stub of git fails. */
+  /** True when the clone of the stub of git always fails. */
   gitFails: boolean
   /** The folder of the stubs. */
   bin: string
@@ -67,7 +76,8 @@ type Machine = {
 
 /** A machine with the stubs of the commands. */
 function machineWith(options: { token?: string; gitFails?: boolean } = {}): Machine {
-  const dir = mkdtempSync(join(tmpdir(), "flow-install-"))
+  const dir = mkdtempSync(join(tmpdir(), "flow-machine-"))
+  machines.push(dir)
   const bin = join(dir, "bin")
   mkdirSync(bin, { recursive: true })
   const git = join(bin, "git")
@@ -103,7 +113,7 @@ function environment(machine: Machine, extra: Record<string, string> = {}): Reco
     FLOW_INSTALL_LOG: machine.log,
     FLOW_INSTALL_TOKEN_LOG: machine.tokenLog,
     FLOW_INSTALL_MARKER: machine.marker,
-    ...(machine.gitFails ? { FLOW_INSTALL_GIT_FAILS: "yes" } : {}),
+    ...(machine.gitFails ? { FLOW_INSTALL_GIT_FAILS: "always" } : {}),
     ...extra,
   }
 }
@@ -147,7 +157,7 @@ describe("the installation from a pipe", () => {
     const script = scriptAlone(machine)
 
     const result = await runCommand({
-      command: `bash ${JSON.stringify(script)}`,
+      command: `printf '' | bash ${JSON.stringify(script)}`,
       cwd: machine.dir,
       env: environment(machine, {
         FLOW_REPOSITORY_URL: REPOSITORY,
@@ -170,7 +180,7 @@ describe("the installation from a pipe", () => {
     const script = scriptAlone(machine)
 
     await runCommand({
-      command: `bash ${JSON.stringify(script)}`,
+      command: `printf '' | bash ${JSON.stringify(script)}`,
       cwd: machine.dir,
       env: environment(machine, { FLOW_REPOSITORY_URL: REPOSITORY }),
       timeoutMs: 60_000,
@@ -189,7 +199,7 @@ describe("the installation from a pipe", () => {
     const script = scriptAlone(machine)
 
     await runCommand({
-      command: `bash ${JSON.stringify(script)}`,
+      command: `printf '' | bash ${JSON.stringify(script)}`,
       cwd: machine.dir,
       env: environment(machine, { FLOW_REPOSITORY_URL: REPOSITORY }),
       timeoutMs: 60_000,
@@ -203,8 +213,8 @@ describe("the installation from a pipe", () => {
     expect(readFileSync(machine.tokenLog, "utf8")).toContain("ghp_the_token_of_the_machine")
   })
 
-  it("asks for a token when the repository cannot be cloned without one", async () => {
-    const machine = machineWith({ gitFails: true })
+  it("asks for a token when the machine has none", async () => {
+    const machine = machineWith()
     const script = scriptAlone(machine)
 
     const result = await runCommand({
@@ -214,10 +224,12 @@ describe("the installation from a pipe", () => {
       timeoutMs: 60_000,
     })
 
-    expect(result.output).toContain("The repository could not be cloned without a token.")
+    expect(result.output).toContain("The machine has no GitHub token.")
     // The token that the human gave is used for the clone.
     expect(readFileSync(machine.tokenLog, "utf8")).toContain("ghp_the_asked_token")
-    // And the installation ran.
+    // And it never appears in a command line.
+    expect(readFileSync(machine.log, "utf8")).not.toContain("ghp_the_asked_token")
+    // The installation ran.
     expect(existsSync(machine.marker)).toBe(true)
   })
 
@@ -242,7 +254,7 @@ describe("the installation from a pipe", () => {
     const script = scriptAlone(machine)
 
     await runCommand({
-      command: `bash ${JSON.stringify(script)} --no-wizard`,
+      command: `printf '' | bash ${JSON.stringify(script)} --no-wizard`,
       cwd: machine.dir,
       env: environment(machine, { FLOW_REPOSITORY_URL: REPOSITORY }),
       timeoutMs: 60_000,

@@ -168,17 +168,17 @@ bootstrap() {
     if clone_with_token "$token" "$checkout"; then
       cloned="yes"
     fi
+  else
+    say "The machine has no GitHub token."
+    token="$(ask_hidden "The GitHub token (an empty answer clones the repository without a token): ")"
+    if [ -n "$token" ] && clone_with_token "$token" "$checkout"; then
+      cloned="yes"
+    fi
   fi
   if [ "$cloned" = "no" ]; then
     # The repository is public: the clone works without a token.
     if git clone --depth 1 "$REPOSITORY_URL" "$checkout"; then
       cloned="yes"
-    else
-      say "The repository could not be cloned without a token."
-      token="$(ask_hidden "The GitHub token (an empty answer stops the installation): ")"
-      if [ -n "$token" ] && clone_with_token "$token" "$checkout"; then
-        cloned="yes"
-      fi
     fi
   fi
   if [ "$cloned" = "no" ]; then
