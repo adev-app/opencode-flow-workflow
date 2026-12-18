@@ -10,6 +10,18 @@
 #   bash install.sh --wizard        # also set the machine up, with questions
 #   bash install.sh --no-wizard     # install the package without the questions
 #
+# The plugin is a program of TypeScript, so the machine needs a runtime for
+# it: bun, node 22.6 or newer, deno, or npx with tsx. The script finds that
+# runtime before it needs one, and it runs the merge of the configuration and
+# the wizard with it.
+#
+# A machine without a runtime is asked whether it may install Node with the
+# official script of Node. The question comes from the terminal, and the
+# environment variable FLOW_INSTALL_NODE gives the answer of the machine:
+# yes or no. It wins over the terminal, so that a machine that nobody watches
+# can install the package on its own. The script never calls sudo, so a
+# machine that is not the root user gets the command of the human and stops.
+#
 # When the script runs from a pipe, it has no package of its own: it clones
 # the repository into a temporary folder when the machine has git, and it
 # downloads an archive over HTTPS when it has not. It runs the installation
@@ -45,6 +57,17 @@ CONFIG_DIR="${OPENCODE_CONFIG_DIR:-$HOME_DIR/.config/opencode}"
 FORCE=""
 SHADCN="auto"
 WIZARD="no"
+
+# The official script of Node. It installs into /usr/local, so it needs the
+# root user. The wizard of the machine uses the same command.
+NODE_INSTALL_SCRIPT="https://nodejs.org/install.sh"
+NODE_INSTALL_COMMAND="curl -fsSL $NODE_INSTALL_SCRIPT | bash -s -- --lts"
+
+# The runtime of the machine that runs a file of TypeScript, and the
+# arguments that come before the file. They are empty when the machine has
+# no runtime at all.
+RUNTIME=""
+RUNTIME_ARGS=()
 
 say() { printf '%s\n' "$*"; }
 
@@ -423,10 +446,144 @@ node_can_run_typescript() {
   local major minor
   major="$(node -p 'process.versions.node.split(".")[0]')"
   minor="$(node -p 'process.versions.node.split(".")[1]')"
-  [ "$major" -gt 23 ] && return 0
-  [ "$major" -eq 23 ] && [ "$minor" -ge 6 ] && return 0
+  [ "$major" -gt 22 ] && return 0
+  [ "$major" -eq 22 ] && [ "$minor" -ge 6 ] && return 0
   return 1
 }
+
+# Find the runtime of the machine that runs a file of TypeScript.
+#
+# The matrix is the one of the wizard: bun, node 22.6 or newer, deno, or npx
+# with tsx. The first one that is there is the one of the plugin, and it runs
+# the merge of the configuration and the wizard.
+find_runtime() {
+  RUNTIME=""
+  RUNTIME_ARGS=()
+  if command -v bun >/dev/null 2>&1; then
+    RUNTIME="bun"
+    RUNTIME_ARGS=(run)
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1 && node_can_run_typescript; then
+    RUNTIME="node"
+    # Node understands TypeScript itself since 23.6. The flag is the way to
+    # ask for it on the versions that need it.
+    if node --experimental-strip-types -e '' >/dev/null 2>&1; then
+      RUNTIME_ARGS=(--experimental-strip-types)
+    fi
+    return 0
+  fi
+  if command -v deno >/dev/null 2>&1; then
+    RUNTIME="deno"
+    # The wizard needs more than the files of the machine: the addresses of
+    # the machine come from the system (sys) and the name resolution asks the
+    # DNS server of the machine (net).
+    RUNTIME_ARGS=(
+      run
+      --allow-read
+      --allow-write
+      --allow-env
+      --allow-run
+      --allow-net
+      --allow-sys
+    )
+    return 0
+  fi
+  if command -v npx >/dev/null 2>&1; then
+    RUNTIME="npx"
+    RUNTIME_ARGS=(-y tsx)
+    return 0
+  fi
+  return 1
+}
+
+# Ask whether Node may be installed with the official script of Node.
+#
+# The answer comes from the terminal of the human, like the question of the
+# token of GitHub. The environment variable FLOW_INSTALL_NODE gives the
+# answer of the machine: yes or no. It wins over the terminal. A machine
+# without a terminal and without that variable has no answer at all.
+ask_about_node() {
+  local answer=""
+  printf '%s' "May Node be installed with the official script of Node? " >&2
+  if [ -n "${FLOW_INSTALL_NODE:-}" ]; then
+    answer="$FLOW_INSTALL_NODE"
+  elif (: > /dev/tty) 2>/dev/null; then
+    IFS= read -r answer < /dev/tty || answer=""
+  fi
+  printf '\n' >&2
+  case "$answer" in
+    y | Y | yes | YES | Yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Install Node with the official script of Node.
+#
+# The script installs into /usr/local, so it needs the root user. The
+# installer never calls sudo: a machine that is not the root user gets the
+# reason and the command of the human.
+install_node_official() {
+  if ! command -v curl >/dev/null 2>&1; then
+    say "  the official script of Node needs curl, and this machine has none."
+    say "  Install curl with the package manager of your distribution, and run this command again:"
+    local family
+    family="$(distribution_family)"
+    if [ "$family" = "unknown" ]; then
+      install_commands_of_every_family curl
+    else
+      say "    $(install_command_of curl "$family")"
+    fi
+    return 1
+  fi
+  if [ "$(id -u)" != "0" ]; then
+    say "  the official script of Node installs into /usr/local and needs the root user."
+    say "  The installer never calls sudo. Run it by hand:"
+    say "    sudo $NODE_INSTALL_COMMAND"
+    return 1
+  fi
+  say "  the official script of Node is running, it takes a moment."
+  # The command is a pipeline, so it cannot come from a variable: the shell
+  # reads the pipe of the command line and not the text of the variable.
+  if ! curl -fsSL "$NODE_INSTALL_SCRIPT" | bash -s -- --lts; then
+    say "  the official script of Node failed, its output is above."
+    return 1
+  fi
+  say "  Node was installed."
+  return 0
+}
+
+# The runtime of the plugin. It is found before it is needed: the merge of
+# the configuration and the wizard are programs of TypeScript.
+#
+# A machine without a runtime is asked whether it may install Node with the
+# official script of Node. Without a runtime the installer cannot merge the
+# configuration and cannot run the wizard, so a machine that says no stops
+# with a plain message.
+if ! find_runtime; then
+  say "This machine has no runtime for the TypeScript of the plugin:"
+  say "bun, node 22.6 or newer, deno, or npx with tsx."
+  if ask_about_node && install_node_official; then
+    # The script of Node puts the binary into /usr/local/bin, and that folder
+    # is not on the PATH of every machine.
+    PATH="/usr/local/bin:$PATH"
+    export PATH
+    # The runtime of the machine may be the node that was just installed.
+    find_runtime || RUNTIME=""
+  fi
+  if [ -z "$RUNTIME" ]; then
+    say ""
+    say "The flow workflow needs a runtime for the TypeScript of the plugin."
+    say "Without one the configuration of OpenCode cannot be merged and the guided setup cannot run."
+    say "Install Node with the official script of Node, and run this command again:"
+    say "  $NODE_INSTALL_COMMAND"
+    exit 1
+  fi
+fi
+say "The plugin runs with $RUNTIME."
+if [ "$RUNTIME" = "npx" ]; then
+  say "  tsx comes from the network and is only used for the merge and the wizard."
+fi
 
 say "The flow workflow is installed into $CONFIG_DIR"
 
@@ -487,55 +644,22 @@ if [ "$PACKAGE_DIR" != "$CONFIG_DIR/plugins/flow" ]; then
 fi
 
 # 3. The configuration: merge, never replace.
-node - "$CONFIG_DIR/opencode.jsonc" <<'NODE'
-const fs = require("node:fs")
-const path = process.argv[2]
-const ours = {
-  default_agent: "orchestrator",
-  worktree: { directory: "../.opencode-worktrees" },
-  permissions: [
-    { action: "shell", resource: "git push *", effect: "deny" },
-    { action: "shell", resource: "git push", effect: "deny" },
-    { action: "shell", resource: "git reset --hard *", effect: "deny" },
-    { action: "shell", resource: "git clean -*", effect: "deny" },
-    { action: "shell", resource: "npm publish *", effect: "deny" },
-    { action: "shell", resource: "pnpm publish *", effect: "deny" },
-    { action: "shell", resource: "yarn publish *", effect: "deny" },
-    { action: "shell", resource: "cargo publish *", effect: "deny" },
-    { action: "shell", resource: "docker push *", effect: "deny" },
-  ],
-}
-let existing = {}
-if (fs.existsSync(path)) {
-  const raw = fs.readFileSync(path, "utf8")
-  const stripped = raw.replace(/("(?:\\.|[^"\\])*")|\/\/.*$/gm, (match, string) => string ?? "")
-  try {
-    existing = JSON.parse(stripped)
-  } catch {
-    console.log("  the existing opencode.jsonc could not be parsed, it was left alone")
-    process.exit(0)
-  }
-}
-const merged = {
-  $schema: existing.$schema ?? "https://opencode.ai/config.json",
-  ...ours,
-  ...existing,
-  worktree: { ...ours.worktree, ...(existing.worktree ?? {}) },
-}
-// The rules are compared by their content, so that a second run does not
-// write the same rule twice.
-const seen = new Set()
-const permissions = []
-for (const rule of [...ours.permissions, ...(existing.permissions ?? [])]) {
-  const key = JSON.stringify([rule.action, rule.resource, rule.effect])
-  if (seen.has(key)) continue
-  seen.add(key)
-  permissions.push(rule)
-}
-merged.permissions = permissions
-fs.writeFileSync(path, JSON.stringify(merged, null, 2) + "\n")
-console.log("  merged  opencode.jsonc")
-NODE
+#
+#    The merge is a program of TypeScript of the plugin: it runs with the
+#    runtime of the machine, the same one that runs the wizard. The file is
+#    merged and never replaced, and a file that cannot be parsed is left
+#    alone.
+install_status=0
+MERGE_ENTRY="$CONFIG_DIR/plugins/flow/merge-config.ts"
+if [ ! -f "$MERGE_ENTRY" ]; then
+  MERGE_ENTRY="$PACKAGE_DIR/merge-config.ts"
+fi
+if [ ! -f "$MERGE_ENTRY" ]; then
+  say "  the merge of the configuration is not there, the plugin was not installed"
+  install_status=1
+else
+  "$RUNTIME" ${RUNTIME_ARGS[@]+"${RUNTIME_ARGS[@]}"} "$MERGE_ENTRY" "$CONFIG_DIR/opencode.jsonc" || install_status=$?
+fi
 
 # 4. The defaults of the workflow.
 # The flow.json of the machine belongs to the user of the machine once it
@@ -575,6 +699,9 @@ say "the project conventions, the design gate and the AGENTS.md of the project."
 #    server and the folder of the projects, and it creates the certificate
 #    authority of the machine. It is never part of the plain installation.
 #
+#    The wizard runs with the runtime of the machine, the same one that runs
+#    the merge of the configuration.
+#
 #    The wizard may install git, and the setting of git comes after it.
 wizard_status=0
 if [ "$WIZARD" = "yes" ]; then
@@ -587,26 +714,8 @@ if [ "$WIZARD" = "yes" ]; then
   if [ ! -f "$WIZARD_ENTRY" ]; then
     say "  the guided setup is not there, the plugin was not installed"
     wizard_status=1
-  elif command -v bun >/dev/null 2>&1; then
-    bun run "$WIZARD_ENTRY" || wizard_status=$?
-  elif command -v node >/dev/null 2>&1 && node_can_run_typescript; then
-    if node --experimental-strip-types -e '' >/dev/null 2>&1; then
-      node --experimental-strip-types "$WIZARD_ENTRY" || wizard_status=$?
-    else
-      node "$WIZARD_ENTRY" || wizard_status=$?
-    fi
-  elif command -v deno >/dev/null 2>&1; then
-    deno run --allow-read --allow-write --allow-env --allow-run "$WIZARD_ENTRY" || wizard_status=$?
-  elif command -v npx >/dev/null 2>&1; then
-    say "  the wizard needs a runtime for the TypeScript of the plugin, it uses tsx for that."
-    say "  tsx comes from the network and is only used for the wizard."
-    npx -y tsx "$WIZARD_ENTRY" || wizard_status=$?
   else
-    say "  no runtime for the TypeScript of the plugin was found (bun, node 22.6 or newer, deno, npx)."
-    say "  The setup can also be done from OpenCode: ask the orchestrator to set the machine up."
-    say "  The answers are the local domain, the IP of the local DNS server, the folder of the"
-    say "  projects, and optionally the HTTPS and HTTP ports and the password of the proxy."
-    wizard_status=1
+    "$RUNTIME" ${RUNTIME_ARGS[@]+"${RUNTIME_ARGS[@]}"} "$WIZARD_ENTRY" || wizard_status=$?
   fi
 fi
 
@@ -626,6 +735,12 @@ if has_git; then
   fi
 else
   say "git is not on this machine, so safe.directory is not set. The wizard can install git."
+fi
+
+# The status of the installation. A merge that failed is a failure of the
+# installation, even when the wizard worked.
+if [ "$install_status" != "0" ]; then
+  exit "$install_status"
 fi
 
 exit $wizard_status

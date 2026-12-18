@@ -28,6 +28,7 @@ runner.ts     git and the commands
 protocol.ts   the prompts of the workers and the markers
 prepare.ts    the migration of a project that is not tailored to the plugin
 scaffold.ts   what a new project gets
+merge-config.ts the merge of the opencode.jsonc of the machine
 setup.ts      the setup of the machine: the questions, the merge, Docker
 ca.ts         the certificate authority of the machine and the trust store
 dns.ts        the name resolution of the machine and the check of the DNS

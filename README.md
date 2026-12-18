@@ -62,6 +62,40 @@ Install git with the package manager of your distribution, and run this command 
   apt install git
 ```
 
+The plugin is a program of TypeScript, so the machine needs a runtime for it:
+`bun`, Node 22.6 or newer, `deno`, or `npx` with `tsx`. The installer finds
+that runtime before it needs one, and it runs the merge of the `opencode.jsonc`
+and the wizard with it. A machine with `bun` merges the configuration with
+`bun`, and a machine with `deno` merges it with `deno`.
+
+A machine without a runtime is asked whether it may install Node with the
+official script of Node. The question comes from the terminal, like the
+question of the token of GitHub:
+
+```text
+This machine has no runtime for the TypeScript of the plugin:
+bun, node 22.6 or newer, deno, or npx with tsx.
+May Node be installed with the official script of Node? y
+  the official script of Node is running, it takes a moment.
+  Node was installed.
+```
+
+The official script of Node installs into `/usr/local`, so it needs the root
+user. The installer never calls `sudo`: a machine that is not the root user
+gets the reason and the command of the human. A no — and a machine without a
+terminal to ask — stops the installation with a plain message:
+
+```text
+The flow workflow needs a runtime for the TypeScript of the plugin.
+Without one the configuration of OpenCode cannot be merged and the guided setup cannot run.
+Install Node with the official script of Node, and run this command again:
+  curl -fsSL https://nodejs.org/install.sh | bash -s -- --lts
+```
+
+The environment variable `FLOW_INSTALL_NODE` gives the answer of the machine:
+`yes` or `no`. It wins over the terminal, so a machine that nobody watches
+can install the package on its own.
+
 The installed plugin is a package of its own: it keeps its `package.json`
 and its tests, so `npm install && npm test` runs the tests of the plugin in
 `~/.config/opencode/plugins/flow`.
@@ -693,6 +727,7 @@ flow/
 │   the plugin: the state machine of the pipeline
 ├── policy.ts          the policy of the categories of the tests
 ├── prepare.ts         the migration of a project that is not tailored to the plugin
+├── merge-config.ts    the merge of the opencode.jsonc of the machine
 ├── github.ts         GitHub: the token, the API, the clone, the push, the sync
 ├── setup.ts, ca.ts, dns.ts, wizard.ts, wizard-cli.ts
 │   the setup of the machine: the wizard, the certificate authority, Docker
@@ -793,8 +828,10 @@ See [docs/plugin.md](docs/plugin.md) for every key.
   the distribution, one question at a time, when they are missing.
 
 - Docker. The previews run in containers.
-- A runtime that understands TypeScript, for the wizard: `bun`, Node 22.6 or
-  newer, `deno`, or `npx` with `tsx`.
+- A runtime that understands TypeScript, for the merge of the `opencode.jsonc`
+  and for the wizard: `bun`, Node 22.6 or newer, `deno`, or `npx` with `tsx`.
+  The installer finds it before it needs it, and it asks whether it may
+  install Node with the official script of Node when the machine has none.
 - The root user, for the trust store of the machine and for the ports 80 and
   443.
 - A distribution whose trust store the wizard writes: Debian and Ubuntu
@@ -802,7 +839,7 @@ See [docs/plugin.md](docs/plugin.md) for every key.
   (`update-ca-trust`), Alpine and openSUSE (`update-ca-certificates`), and
   macOS (the keychain of the system). On every other distribution the wizard
   prints the exact steps of the human.
-- Node.js, only for the installer and the design gate.
+- Node.js, only for the design gate and for the tests of the plugin.
 - No npm dependency of the plugin itself. The published `@opencode-ai/plugin`
   package lags behind the runtime of the binary, so the plugin imports
   nothing and types its context structurally.

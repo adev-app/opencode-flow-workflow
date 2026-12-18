@@ -154,6 +154,72 @@ Install git with the package manager of your distribution, and run this command 
   apt install git
 ```
 
+### The runtime of the plugin
+
+The plugin is a program of TypeScript, so the machine needs a runtime for it:
+`bun`, Node 22.6 or newer, `deno`, or `npx` with `tsx`. The installer finds
+the runtime before it needs one, and it uses it for the merge of the
+`opencode.jsonc` and for the wizard. A machine with `bun` merges the
+configuration with `bun` and starts the wizard with `bun`.
+
+| Runtime | The command that runs a file of TypeScript |
+| --- | --- |
+| `bun` | `bun run <file>` |
+| Node 22.6 or newer | `node --experimental-strip-types <file>`, and `node <file>` on the versions that understand TypeScript without the flag |
+| `deno` | `deno run --allow-read --allow-write --allow-env --allow-run --allow-net --allow-sys <file>` |
+| `npx` | `npx -y tsx <file>` — `tsx` comes from the network |
+
+A machine without a runtime is asked whether it may install Node with the
+official script of Node. The question comes from the terminal of the human,
+like the question of the token of GitHub. The environment variable
+`FLOW_INSTALL_NODE` gives the answer of the machine: `yes` or `no`. It wins
+over the terminal, so a machine that nobody watches can install the package on
+its own.
+
+```text
+This machine has no runtime for the TypeScript of the plugin:
+bun, node 22.6 or newer, deno, or npx with tsx.
+May Node be installed with the official script of Node? y
+  the official script of Node is running, it takes a moment.
+  Node was installed.
+```
+
+The official script of Node (`curl -fsSL https://nodejs.org/install.sh | bash
+-s -- --lts`) installs into `/usr/local` and needs the root user. The
+installer never calls `sudo`: a machine that is not the root user gets the
+reason and the command of the human, and the installation stops. A no — and a
+machine without a terminal to ask — stops with a plain message that says what
+the machine cannot do without a runtime:
+
+```text
+The flow workflow needs a runtime for the TypeScript of the plugin.
+Without one the configuration of OpenCode cannot be merged and the guided setup cannot run.
+Install Node with the official script of Node, and run this command again:
+  curl -fsSL https://nodejs.org/install.sh | bash -s -- --lts
+```
+
+The wizard keeps its own question about Node: it asks before the questions of
+the setup when Node is missing or older than 22.6, and it installs it with the
+official script of Node.
+
+### The merge of the configuration
+
+The merge of the `opencode.jsonc` lives in the plugin: `merge-config.ts` is a
+program of TypeScript of its own, without an import of the plugin, so that
+every runtime can run it. The installer runs it with the runtime of the
+machine.
+
+The merge never replaces the configuration:
+
+- the keys that are already there stay,
+- the rules of the plugin come first, and the rules that are already there
+  come after them. A rule that is there already is not written twice,
+- the file is JSON with comments: the comments of a line, the comments of a
+  block and the commas that come before a closing bracket are read,
+- a file that cannot be parsed is left alone, and the message says that the
+  plugin was not configured,
+- a second run changes nothing.
+
 The repository is a constant of the script, and the environment variable
 `FLOW_REPOSITORY_URL` changes it. The archive of the same repository comes
 with it, and the environment variable `FLOW_ARCHIVE_URL` changes that one.
@@ -521,7 +587,7 @@ about a missing tool before the answers of the setup.
 | `openssl` | the certificate authority of the machine | `openssl version` |
 | `curl` | the API of GitHub | `curl --version` |
 | Docker | the previews, which run in containers | `docker --version` |
-| a runtime that understands TypeScript | the wizard, which is a program of TypeScript | `bun --version`, `node --version`, `deno --version`, `npx --version` |
+| a runtime that understands TypeScript | the wizard and the merge of the configuration, which are programs of TypeScript | `bun --version`, `node --version`, `deno --version`, `npx --version` |
 | OpenCode | the plugin runs inside OpenCode, and the web UI of OpenCode serves it | `opencode --version`, or `~/.opencode/bin/opencode --version`, and the latest version of the npm package `opencode-ai` |
 | the root user | the trust store of the machine and the ports 80 and 443 | the user id of the process |
 
@@ -1338,7 +1404,7 @@ other machines is local.
 | `openssl` | the certificate authority of the machine |
 | `curl` | the API of GitHub |
 | Docker | the previews, which run in containers |
-| a runtime that understands TypeScript | the wizard: `bun`, Node 22.6 or newer, `deno`, or `npx` with `tsx` |
+| a runtime that understands TypeScript | the merge of the `opencode.jsonc` and the wizard: `bun`, Node 22.6 or newer, `deno`, or `npx` with `tsx` |
 | the root user | the trust store of the machine and the ports 80 and 443 |
 | a distribution whose trust store the wizard writes | Debian and Ubuntu, Fedora, RHEL, CentOS, Rocky, AlmaLinux, Alpine, openSUSE and macOS |
 
