@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest"
 import {
   buildImplementerPrompt,
   buildReviewerPrompt,
+  MARKER_APPROVED,
+  MARKER_CHANGES,
   parseCategoryVerdicts,
   parseVerdict,
 } from "../protocol.ts"
@@ -166,6 +168,30 @@ describe("the prompt of the reviewer", () => {
     })
     expect(prompt).toContain("The machine requires no category of the tests")
     expect(prompt).not.toContain("- `<the category>`: accepted")
+  })
+})
+
+describe("the verdict of the reviewer", () => {
+  it("reads the marker that ends the answer", () => {
+    expect(parseVerdict(`the change is good\n\n${MARKER_APPROVED}`).approved).toBe(true)
+    expect(parseVerdict(`the change is wrong\n\n${MARKER_CHANGES}`).approved).toBe(false)
+  })
+
+  it("is not taken for an approval when the reviewer quotes the marker of the approval", () => {
+    // The reviewer explains itself with the marker of the approval and then
+    // asks for changes: the verdict is the marker that ends the answer.
+    const answer = `I am not writing ${MARKER_APPROVED} here.\n\nThe e2e suite is wrong\n\n${MARKER_CHANGES}`
+    const verdict = parseVerdict(answer)
+    expect(verdict.found).toBe(true)
+    expect(verdict.approved).toBe(false)
+    expect(verdict.findings).toContain("The e2e suite is wrong")
+  })
+
+  it("is not taken for a request for changes when the reviewer quotes the marker of the changes", () => {
+    const answer = `I could have written ${MARKER_CHANGES}, but the change is good.\n\n${MARKER_APPROVED}`
+    const verdict = parseVerdict(answer)
+    expect(verdict.found).toBe(true)
+    expect(verdict.approved).toBe(true)
   })
 })
 

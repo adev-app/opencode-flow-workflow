@@ -343,11 +343,18 @@ export function parseReport(text: string): string {
 
 export type Verdict = { approved: boolean; findings: string; found: boolean }
 
+/**
+ * Read the verdict of the reviewer.
+ *
+ * The verdict is the marker that ends the answer, so the last marker of the
+ * text is the one that counts. A reviewer that quotes a marker while it
+ * explains itself, and then asks for changes, is not taken for an approval.
+ */
 export function parseVerdict(text: string): Verdict {
   if (!text) return { approved: false, findings: "", found: false }
-  const approvedIndex = text.indexOf(MARKER_APPROVED)
-  const changesIndex = text.indexOf(MARKER_CHANGES)
-  if (approvedIndex !== -1 && (changesIndex === -1 || approvedIndex < changesIndex)) {
+  const approvedIndex = text.lastIndexOf(MARKER_APPROVED)
+  const changesIndex = text.lastIndexOf(MARKER_CHANGES)
+  if (approvedIndex !== -1 && (changesIndex === -1 || approvedIndex > changesIndex)) {
     return { approved: true, findings: text.slice(0, approvedIndex).trim(), found: true }
   }
   if (changesIndex !== -1) {
