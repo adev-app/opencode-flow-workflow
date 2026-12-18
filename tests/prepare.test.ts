@@ -104,6 +104,50 @@ describe("the test landscape of a project", () => {
     expect(integration).toBeTruthy()
     expect(integration?.command).toBeUndefined()
   })
+
+  it("takes the unit category from a generic folder only with a configuration file", () => {
+    const directory = projectWith({
+      "package.json": packageJson({}),
+      "tests/app.test.ts": "test('the app', async () => {})",
+    })
+    const landscape = detectTestLandscape(directory)
+    // A generic folder alone does not say that the project has unit tests.
+    expect(landscape.categories.map((category) => category.name)).toEqual([])
+
+    const withConfig = projectWith({
+      "package.json": packageJson({}),
+      "tests/app.test.ts": "test('the app', async () => {})",
+      "vitest.config.ts": "export default { test: {} }\n",
+    })
+    const landscapeOfConfig = detectTestLandscape(withConfig)
+    const unit = landscapeOfConfig.categories.find((category) => category.name === "unit")
+    expect(unit).toBeTruthy()
+    expect(unit?.evidence).toContain("vitest.config.ts")
+  })
+
+  it("takes the unit category from a folder that names it", () => {
+    const directory = projectWith({
+      "package.json": packageJson({}),
+      "__tests__/app.test.ts": "test('the app', async () => {})",
+    })
+    const landscape = detectTestLandscape(directory)
+    const unit = landscape.categories.find((category) => category.name === "unit")
+    expect(unit).toBeTruthy()
+    expect(unit?.evidence).toContain("__tests__/")
+  })
+
+  it("takes the e2e category from a configuration file of its own", () => {
+    const directory = projectWith({
+      "package.json": packageJson({}, { "@playwright/test": "^1.0.0" }),
+      "playwright.config.ts": PLAYWRIGHT_WITH_ITS_OWN_SERVER,
+      "tests/home.spec.ts": "test('the home page', async () => {})",
+    })
+    const landscape = detectTestLandscape(directory)
+    const e2e = landscape.categories.find((category) => category.name === "e2e")
+    expect(e2e).toBeTruthy()
+    expect(e2e?.evidence).toContain("playwright.config.ts")
+    expect(e2e?.command).toBe("npx playwright test")
+  })
 })
 
 describe("the e2e suite of a project", () => {
@@ -139,6 +183,24 @@ describe("the e2e suite of a project", () => {
     const report = prepareProject(directory)
     expect(report.e2e.file).toBeUndefined()
     expect(formatPrepareReport(report)).toContain("The project has no e2e suite")
+  })
+
+  it("reports the e2e suite of a project whose suite lives in a tests folder", () => {
+    const directory = projectWith({
+      "package.json": packageJson({}, { "@playwright/test": "^1.0.0" }),
+      "playwright.config.ts": PLAYWRIGHT_WITH_ITS_OWN_SERVER,
+      "tests/home.spec.ts": "test('the home page', async () => {})",
+    })
+    const report = prepareProject(directory)
+    // The report is decided by the configuration file of the suite and not
+    // only by the category.
+    expect(report.e2e.file).toBe("playwright.config.ts")
+    expect(report.e2e.line).toBe(5)
+    expect(report.e2e.startsOwnServer).toBe(true)
+    const text = formatPrepareReport(report)
+    expect(text).toContain("playwright.config.ts:5")
+    expect(text).toContain("What the implementer has to change")
+    expect(text).not.toContain("The project has no e2e suite")
   })
 
   it("says that a suite of the preview runs against the preview", () => {

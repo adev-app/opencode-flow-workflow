@@ -71,15 +71,42 @@ export type TestLandscape = {
 /**
  * The folders that hold the tests of a project.
  *
- * The name of the folder says which category it holds, and a folder of the
- * tests without a name says `unit`.
+ * The name of the folder says which category it holds.
  */
 const CATEGORY_FOLDERS: Record<string, string[]> = {
-  unit: ["test/unit", "tests/unit", "unit", "__tests__", "src/__tests__", "test", "tests", "spec"],
+  unit: ["test/unit", "tests/unit", "unit", "__tests__", "src/__tests__"],
   e2e: ["e2e", "test/e2e", "tests/e2e", "playwright", "cypress/e2e"],
   integration: ["integration", "test/integration", "tests/integration"],
   system: ["system", "system-tests", "test/system", "tests/system"],
 }
+
+/**
+ * The folders that hold the tests without naming their category.
+ *
+ * They hold the unit tests only when a configuration file names them: a
+ * project with a `tests/` folder and a playwright configuration holds an
+ * e2e suite, not unit tests.
+ */
+const GENERIC_TEST_FOLDERS = ["test", "tests", "spec"]
+
+/**
+ * The configuration files that name the unit tests of a project.
+ *
+ * The file of a unit framework names the folder of the unit tests, so that
+ * a generic folder is enough to know that the category is there.
+ */
+const UNIT_CONFIG_FILES = [
+  "vitest.config.ts",
+  "vitest.config.js",
+  "vitest.config.mts",
+  "vitest.config.mjs",
+  "vitest.config.cjs",
+  "jest.config.ts",
+  "jest.config.js",
+  "jest.config.mts",
+  "jest.config.mjs",
+  "jest.config.cjs",
+]
 
 /** The frameworks of the tests, with the dependencies that name them. */
 const TEST_FRAMEWORKS: Record<string, string[]> = {
@@ -175,15 +202,15 @@ export function detectTestLandscape(dir: string): TestLandscape {
       categories.push({ name, command: `${info.packageManager} test`, evidence: "the script `test`" })
       continue
     }
-    const folder = firstExisting(dir, CATEGORY_FOLDERS[name] ?? [])
-    if (!folder) continue
+    const files = categoryFiles(name, dir)
+    if (!files) continue
     // The tests of the category are there, but no script runs them. The
     // framework of the category knows how to run them.
     const command = frameworkCommand(name, dir, dependencies, python)
     categories.push({
       name,
       ...(command ? { command } : {}),
-      evidence: `the folder \`${folder}/\``,
+      evidence: files.evidence,
     })
   }
 
@@ -200,6 +227,51 @@ export function detectTestLandscape(dir: string): TestLandscape {
     checks: detectChecks(dir, scripts, info.packageManager),
     ...(info.testCommand ? { testCommand: info.testCommand } : {}),
   }
+}
+
+/**
+ * The files that hold the tests of a category.
+ *
+ * The unit tests live in a folder that names the category, or in a generic
+ * folder that a configuration file names: a project with a `tests/` folder
+ * and a playwright configuration holds an e2e suite, not unit tests.
+ *
+ * The e2e tests live in an e2e folder or in a configuration file of their
+ * own: a project whose suite lives in `tests/` has a playwright
+ * configuration and no e2e folder.
+ */
+function categoryFiles(name: string, dir: string): { evidence: string } | undefined {
+  if (name === "unit") {
+    const config = firstExisting(dir, UNIT_CONFIG_FILES)
+    const folders = config
+      ? [...(CATEGORY_FOLDERS.unit ?? []), ...GENERIC_TEST_FOLDERS]
+      : (CATEGORY_FOLDERS.unit ?? [])
+    const folder = firstExisting(dir, folders)
+    if (!folder) return undefined
+    const generic = GENERIC_TEST_FOLDERS.includes(folder)
+    return {
+      evidence:
+        generic && config
+          ? `the folder \`${folder}/\` and the configuration file \`${config}\``
+          : `the folder \`${folder}/\``,
+    }
+  }
+  if (name === "e2e") {
+    const config = firstExisting(dir, E2E_CONFIG_FILES)
+    const folder = firstExisting(dir, CATEGORY_FOLDERS.e2e ?? [])
+    if (folder) {
+      return {
+        evidence: config
+          ? `the folder \`${folder}/\` and the configuration file \`${config}\``
+          : `the folder \`${folder}/\``,
+      }
+    }
+    if (config) return { evidence: `the configuration file \`${config}\`` }
+    return undefined
+  }
+  const folder = firstExisting(dir, CATEGORY_FOLDERS[name] ?? [])
+  if (!folder) return undefined
+  return { evidence: `the folder \`${folder}/\`` }
 }
 
 /**
@@ -555,6 +627,23 @@ export type PrepareReport = PreparePlan & {
 }
 
 /**
+ * The report about the e2e suite of a project.
+ *
+ * The report is decided by the presence of a configuration file of an e2e
+ * suite and not only by the category: a project whose suite lives in
+ * `tests/` has a playwright configuration and no script for it, and its
+ * report names the file and the line that decide it.
+ */
+function e2eReportOf(dir: string, landscape: TestLandscape): E2ePreviewUsage {
+  const hasConfig = E2E_CONFIG_FILES.some((name) => existsSync(join(dir, name)))
+  const hasCategory = landscape.categories.some((category) => category.name === "e2e")
+  if (!hasConfig && !hasCategory) {
+    return { usesPreview: false, startsOwnServer: false }
+  }
+  return detectE2ePreviewUsage(dir)
+}
+
+/**
  * The plan of the migration of a project.
  *
  * The project is read, the configuration is upgraded field by field and the
@@ -563,11 +652,8 @@ export type PrepareReport = PreparePlan & {
  */
 export function planProject(dir: string): PreparePlan {
   const landscape = detectTestLandscape(dir)
-  const hasE2e = landscape.categories.some((category) => category.name === "e2e")
   // A project without an e2e suite has nothing to decide about the preview.
-  const e2e = hasE2e
-    ? detectE2ePreviewUsage(dir)
-    : { usesPreview: false, startsOwnServer: false }
+  const e2e = e2eReportOf(dir, landscape)
   const existing = readJsonFile(join(dir, FLOW_CONFIG_PATH))
   const upgrade = upgradeFlowConfig(existing, landscape)
   const problems: string[] = []
