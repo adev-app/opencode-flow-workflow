@@ -208,7 +208,8 @@ per question, with concrete options instead of open text:
 - **Test categories** — the categories of the tests of the project: `unit`,
   `e2e`, `integration` and `system`. They are a part of the spec, because the
   machine requires them: the plugin appends the criterion of the categories to
-  the spec of every task whose project has more than the `unit` category. The
+  the spec of every task, and the criterion names the categories that the
+  machine requires and the ones that the project does not have yet. The
   criterion says that the tests of every category exist, run against the
   preview of the worktree and are meaningful.
 - **Risks** — what could break, and what is explicitly out of scope.

@@ -84,9 +84,9 @@ verdict decides whether the task is merged or goes back to the implementer.
 
 ## The categories of the tests
 
-The machine requires these categories: `unit`, `e2e`, `integration` and
-`system`. The pipeline ran the categories that the project has, and the
-checklist of the task names the ones that are missing.
+The machine requires a list of categories, and the checklist of the task names
+them. The pipeline ran the categories that the project has, and the checklist
+names the ones that are missing.
 
 For every required category, check three things:
 
