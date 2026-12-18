@@ -4,6 +4,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { changedKeys, runWizard, validateTestCategories } from "../wizard.ts"
+import {
+  OPENCODE_INSTALL_COMMAND,
+  OPENCODE_LATEST_COMMAND,
+  OPENCODE_LOCAL_VERSION_COMMAND,
+  OPENCODE_VERSION_COMMAND,
+} from "../requirements.ts"
 import { runShell, type CommandRunner } from "../runner.ts"
 
 /**
@@ -37,7 +43,9 @@ function machineWithout(github = githubAnswer(JSON.stringify({ login: "my-user" 
  *
  * The tools of the requirements answer with the version that the machine has,
  * so that the questions of the wizard do not depend on the machine that runs
- * the tests.
+ * the tests. OpenCode answers with a version that the registry of npm names
+ * as the latest one, so that the wizard does not ask about it, unless the
+ * test says so.
  */
 function machineRunner(options: {
   /** The answer of the API of GitHub. */
@@ -48,6 +56,14 @@ function machineRunner(options: {
   withoutWebServer?: boolean
   /** The user that runs the wizard. The root user by default. */
   uid?: number
+  /** The version of OpenCode that the machine has, or none when it is missing. */
+  opencode?: string | null
+  /** The version that the registry of npm reports as the latest one. */
+  npm?: string
+  /** The answer of the official installer of OpenCode. */
+  opencodeInstaller?: string
+  /** The official installer of OpenCode fails. */
+  opencodeInstallerFails?: boolean
 } = {}): CommandRunner {
   const github =
     options.github ?? githubAnswer(JSON.stringify({ login: "my-user" }), 200, { "x-oauth-scopes": "repo, read:org" })
@@ -67,6 +83,27 @@ function machineRunner(options: {
     if (command === "curl --version") return found("curl 8.5.0")
     if (command === "node --version") return found("v22.6.0")
     if (command === "bun --version" || command === "deno --version") return absent(command)
+    // OpenCode: the version of the machine, the latest one from the registry
+    // of npm, and the official installer. The tests never touch the network.
+    if (command === OPENCODE_VERSION_COMMAND || command === OPENCODE_LOCAL_VERSION_COMMAND) {
+      return options.opencode === null
+        ? absent(command)
+        : found(options.opencode ?? "opencode v2.6.1")
+    }
+    if (command === OPENCODE_LATEST_COMMAND) {
+      return found(options.npm ?? JSON.stringify({ version: "2.6.1" }))
+    }
+    if (command === OPENCODE_INSTALL_COMMAND) {
+      if (options.opencodeInstallerFails) {
+        return {
+          ok: false,
+          exitCode: 1,
+          output: options.opencodeInstaller ?? "curl: (6) could not resolve opencode.ai",
+          timedOut: false,
+        }
+      }
+      return found(options.opencodeInstaller ?? "Downloading OpenCode 2.7.0...")
+    }
     // The web server of the machine: the wizard asks it before it asks about
     // the web UI.
     if (command.includes("--max-time")) {
@@ -1073,6 +1110,7 @@ describe("the requirements of the machine", () => {
       "n",
       "n",
       "n",
+      "n",
       // The levels of the installation come next.
       "n",
       "n",
@@ -1110,6 +1148,8 @@ describe("the requirements of the machine", () => {
           "bun --version",
           "deno --version",
           "npx --version",
+          "opencode --version",
+          OPENCODE_LOCAL_VERSION_COMMAND,
         ],
       }),
       resolveDns,
@@ -1124,8 +1164,10 @@ describe("the requirements of the machine", () => {
     expect(text()).toContain("curl is missing")
     expect(text()).toContain("Docker is missing")
     expect(text()).toContain("a runtime that understands TypeScript is missing")
+    expect(text()).toContain("OpenCode is missing")
     expect(text()).toContain("get.docker.com")
     expect(text()).toContain("nodejs.org/install.sh")
+    expect(text()).toContain("https://opencode.ai/install")
 
     // And every missing thing gets a question of its own.
     expect(text()).toContain("May git be installed?")
@@ -1133,6 +1175,7 @@ describe("the requirements of the machine", () => {
     expect(text()).toContain("May curl be installed?")
     expect(text()).toContain("May Docker be installed with the official installation of Docker?")
     expect(text()).toContain("May Node be installed with the official script of Node?")
+    expect(text()).toContain("May OpenCode be installed with the official installer?")
 
     // A missing thing is a question and not an error.
     expect(report.failed.length).toBe(0)
@@ -1267,6 +1310,200 @@ describe("the requirements of the machine", () => {
     expect(secondSink.text()).not.toContain("May Docker be installed")
     const docker = report.skipped.find((entry) => entry.action === "requirement docker")
     expect(docker?.detail).toContain("the human said no")
+  })
+})
+
+describe("the requirement of OpenCode", () => {
+  it("installs OpenCode with the official installer when the human says yes", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    // The machine has no OpenCode, and the registry of npm has 2.7.0. The
+    // first answer is the one about Docker, which is missing as well.
+    const base = machineRunner({ npm: JSON.stringify({ version: "2.7.0" }) })
+    let installed = false
+    const runner: CommandRunner = async (command, options_) => {
+      if (command === OPENCODE_INSTALL_COMMAND) {
+        installed = true
+        return { ok: true, exitCode: 0, output: "Downloading OpenCode 2.7.0...", timedOut: false }
+      }
+      if (command === OPENCODE_VERSION_COMMAND || command === OPENCODE_LOCAL_VERSION_COMMAND) {
+        return installed
+          ? { ok: true, exitCode: 0, output: "opencode v2.7.0", timedOut: false }
+          : { ok: false, exitCode: 127, output: `${command}: command not found`, timedOut: false }
+      }
+      return base(command, options_)
+    }
+    const answers = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
+    const input = inputFrom(answers, { requirements: ["n", "y"] })
+    const { stream, text } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("May OpenCode be installed with the official installer?")
+    const opencode = report.done.find((entry) => entry.action === "requirement opencode")
+    expect(opencode?.detail).toContain("installed")
+    expect(opencode?.detail).toContain("2.7.0")
+    expect(report.failed.length).toBe(0)
+    // The answer is remembered in the state directory of the machine.
+    const remembered = JSON.parse(readFileSync(join(stateDir, "requirements.json"), "utf8")) as {
+      answers: Record<string, { answer: string }>
+    }
+    expect(remembered.answers.opencode?.answer).toBe("yes")
+  })
+
+  it("does not ask about OpenCode that is present and up to date, and reports it", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const answers = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
+    const input = inputFrom(answers)
+    const { stream, text } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    // The question is not asked, and the version that the machine has is in
+    // the report.
+    expect(text()).not.toContain("May OpenCode be installed")
+    const opencode = report.skipped.find((entry) => entry.action === "requirement opencode")
+    expect(opencode?.detail).toContain("up to date")
+    expect(opencode?.detail).toContain("2.6.1")
+  })
+
+  it("asks about OpenCode that is older than the latest version and remembers the no", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    // The machine has 2.6.1, and the registry of npm has 2.7.0.
+    const runner = machineRunner({ npm: JSON.stringify({ version: "2.7.0" }) })
+    const answers = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
+    const input = inputFrom(answers, { requirements: ["n", "n"] })
+    const { stream, text } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(text()).toContain("older than the latest version")
+    expect(text()).toContain("May OpenCode be installed with the official installer?")
+    const opencode = report.skipped.find((entry) => entry.action === "requirement opencode")
+    expect(opencode?.detail).toContain("the human said no")
+    // The answer is remembered in the state directory of the machine.
+    const remembered = JSON.parse(readFileSync(join(stateDir, "requirements.json"), "utf8")) as {
+      answers: Record<string, { answer: string }>
+    }
+    expect(remembered.answers.opencode?.answer).toBe("no")
+  })
+
+  it("runs the installer again without asking when the answer of yes is remembered", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    // The registry of npm has 2.8.0, so the OpenCode of the machine stays
+    // older than the latest one, in both runs. The first answer of each run
+    // is the one about Docker, which is missing as well.
+    const runner = machineRunner({ npm: JSON.stringify({ version: "2.8.0" }) })
+    const answers = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
+    const secondAnswers = ["", "y", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
+
+    const first = inputFrom(answers, { requirements: ["n", "y"] })
+    const firstSink = sink()
+    await runWizard({
+      input: first as unknown as NodeJS.ReadableStream,
+      output: firstSink.stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+    expect(firstSink.text()).toContain("May OpenCode be installed")
+
+    // The second run remembers the answer: it asks nothing and runs the
+    // installer all the same.
+    const second = inputFrom(secondAnswers, { requirements: [], levels: [] })
+    const secondSink = sink()
+    const report = await runWizard({
+      input: second as unknown as NodeJS.ReadableStream,
+      output: secondSink.stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(secondSink.text()).not.toContain("May OpenCode be installed")
+    const opencode = report.done.find((entry) => entry.action === "requirement opencode")
+    expect(opencode?.detail).toContain("installed")
+  })
+
+  it("reports the failure of the installer of OpenCode with its output", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    // The machine has no OpenCode, and the installer does not answer.
+    const runner = machineRunner({
+      npm: JSON.stringify({ version: "2.7.0" }),
+      opencode: null,
+      opencodeInstallerFails: true,
+    })
+    const answers = ["local.test", "127.0.0.1", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
+    const input = inputFrom(answers, { requirements: ["n", "y"] })
+    const { stream } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir: join(directory, "state"),
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    const opencode = report.warnings.find((entry) => entry.action === "requirement opencode")
+    expect(opencode?.detail).toContain("failed")
+    expect(opencode?.detail).toContain("curl: (6) could not resolve opencode.ai")
+    expect(report.failed.length).toBe(0)
   })
 })
 

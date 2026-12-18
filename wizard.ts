@@ -25,6 +25,7 @@ import {
   checkRequirements,
   describeRequirement,
   installNodeOfficial,
+  installOpencodeOfficial,
   machineUserId,
   readRequirementAnswers,
   rememberRequirementAnswer,
@@ -373,8 +374,8 @@ type RequirementOutcome = {
  * Install a requirement of the machine with the installation of its vendor.
  *
  * The wizard never runs the package manager of the distribution: Docker comes
- * with the official installation of Docker, and Node with the official script
- * of Node.
+ * with the official installation of Docker, Node with the official script of
+ * Node, and OpenCode with the official installer of OpenCode.
  */
 async function installRequirement(
   check: RequirementCheck,
@@ -383,6 +384,9 @@ async function installRequirement(
 ): Promise<{ ok: boolean; detail: string }> {
   if (check.key === "docker") return installDockerOfficial(runner, { uid })
   if (check.key === "typescript") return installNodeOfficial(runner, { uid })
+  // The installer of OpenCode puts the binary into the home folder, so it
+  // needs no root user.
+  if (check.key === "opencode") return installOpencodeOfficial(runner)
   return {
     ok: false,
     detail: `The wizard does not install ${check.name} by itself. ${check.manualSteps.join(" ")}`,
@@ -394,7 +398,9 @@ async function installRequirement(
  *
  * They come before the first question of the setup: the human hears about a
  * missing tool before the questions. Every missing thing gets a question of
- * its own, and the answer of the human is remembered, so that a second run
+ * its own, and OpenCode that is there but older than the latest version gets
+ * the same question as a missing one, because the wizard updates it with the
+ * same installer. The answer of the human is remembered, so that a second run
  * does not ask again.
  */
 async function askRequirements(
@@ -403,67 +409,83 @@ async function askRequirements(
   options: { runner: CommandRunner; stateDir: string; uid: number },
 ): Promise<RequirementOutcome[]> {
   const checks = await checkRequirements(options.runner, { uid: options.uid })
-  const missing = checks.filter((check) => !check.present)
+  const toAsk = checks.filter((check) => !check.present || check.outdated === true)
   const outcomes: RequirementOutcome[] = []
-  if (missing.length === 0) return outcomes
+  if (toAsk.length > 0) {
+    output.write("The wizard checks what the machine needs before it asks anything:\n")
+    for (const check of toAsk) {
+      output.write(`  - ${describeRequirement(check)}\n`)
+    }
+    output.write("\n")
 
-  output.write("The wizard checks what the machine needs before it asks anything:\n")
-  for (const check of missing) {
-    output.write(`  - ${describeRequirement(check)}\n`)
+    const remembered = readRequirementAnswers(options.stateDir)
+    for (const check of toAsk) {
+      const known = remembered[check.key]
+      // Every missing thing gets a question of its own. The answer of the
+      // human is remembered, so that a second run does not ask again.
+      let answer = known?.answer
+      if (!answer) {
+        const yes = await askYesNo(reader, output, check.question)
+        output.write("\n")
+        answer = yes ? "yes" : "no"
+        rememberRequirementAnswer(options.stateDir, check.key, answer)
+      }
+      if (answer === "no") {
+        // The human says no: the machine stays as it is, and the wizard says
+        // what it cannot do without the thing. A thing that cannot be
+        // installed at all keeps its steps: the human may want it later.
+        const steps = check.install === "none" ? ` ${check.manualSteps.join(" ")}` : ""
+        const verb = check.outdated === true ? "updated" : "installed"
+        outcomes.push({
+          key: check.key,
+          status: "skipped",
+          detail: `${check.name} was not ${verb}: the human said no${known?.at ? ` on ${known.at}` : ""}. ${check.purpose}.${steps}`,
+        })
+        continue
+      }
+      if (check.install === "none") {
+        // The root user cannot be installed: the wizard says what it cannot do
+        // without it, and how to have it.
+        outcomes.push({
+          key: check.key,
+          status: "skipped",
+          detail: `The wizard cannot install ${check.name} by itself. ${check.purpose}. ${check.manualSteps.join(" ")}`,
+        })
+        continue
+      }
+      if (check.install === "manual") {
+        // The wizard never runs the package manager of the distribution: it
+        // gives the command to the human.
+        outcomes.push({
+          key: check.key,
+          status: "skipped",
+          detail: `The wizard does not run the package manager of the distribution. Install ${check.name} with: ${check.installCommand ?? check.manualSteps.join(" ")}`,
+        })
+        continue
+      }
+      const install = await installRequirement(check, options.runner, options.uid)
+      outcomes.push({
+        key: check.key,
+        status: install.ok ? "installed" : "failed",
+        detail: install.ok
+          ? install.detail
+          : `${install.detail} ${check.purpose}.`,
+      })
+    }
   }
-  output.write("\n")
-
-  const remembered = readRequirementAnswers(options.stateDir)
-  for (const check of missing) {
-    const known = remembered[check.key]
-    // Every missing thing gets a question of its own. The answer of the
-    // human is remembered, so that a second run does not ask again.
-    let answer = known?.answer
-    if (!answer) {
-      const yes = await askYesNo(reader, output, check.question)
-      output.write("\n")
-      answer = yes ? "yes" : "no"
-      rememberRequirementAnswer(options.stateDir, check.key, answer)
-    }
-    if (answer === "no") {
-      // The human says no: the machine stays as it is, and the wizard says
-      // what it cannot do without the thing. A thing that cannot be
-      // installed at all keeps its steps: the human may want it later.
-      const steps = check.install === "none" ? ` ${check.manualSteps.join(" ")}` : ""
-      outcomes.push({
-        key: check.key,
-        status: "skipped",
-        detail: `${check.name} was not installed: the human said no${known?.at ? ` on ${known.at}` : ""}. ${check.purpose}.${steps}`,
-      })
-      continue
-    }
-    if (check.install === "none") {
-      // The root user cannot be installed: the wizard says what it cannot do
-      // without it, and how to have it.
-      outcomes.push({
-        key: check.key,
-        status: "skipped",
-        detail: `The wizard cannot install ${check.name} by itself. ${check.purpose}. ${check.manualSteps.join(" ")}`,
-      })
-      continue
-    }
-    if (check.install === "manual") {
-      // The wizard never runs the package manager of the distribution: it
-      // gives the command to the human.
-      outcomes.push({
-        key: check.key,
-        status: "skipped",
-        detail: `The wizard does not run the package manager of the distribution. Install ${check.name} with: ${check.installCommand ?? check.manualSteps.join(" ")}`,
-      })
-      continue
-    }
-    const install = await installRequirement(check, options.runner, options.uid)
+  // OpenCode that is present and up to date gets no question: the wizard
+  // reports the version that it found, so that the human sees what the
+  // machine has.
+  const opencode = checks.find((check) => check.key === "opencode")
+  if (
+    opencode?.present &&
+    opencode.outdated !== true &&
+    !outcomes.some((outcome) => outcome.key === "opencode")
+  ) {
     outcomes.push({
-      key: check.key,
-      status: install.ok ? "installed" : "failed",
-      detail: install.ok
-        ? install.detail
-        : `${install.detail} ${check.purpose}.`,
+      key: "opencode",
+      status: "skipped",
+      detail: `OpenCode is installed and up to date: ${opencode.detail}.`,
     })
   }
   return outcomes

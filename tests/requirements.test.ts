@@ -5,9 +5,17 @@ import { describe, expect, it } from "vitest"
 import {
   DOCKER_INSTALL_COMMAND,
   NODE_INSTALL_COMMAND,
+  OPENCODE_INSTALL_COMMAND,
+  OPENCODE_LATEST_COMMAND,
+  OPENCODE_LOCAL_VERSION_COMMAND,
   checkRequirements,
+  compareVersions,
   describeRequirement,
   installNodeOfficial,
+  installOpencodeOfficial,
+  latestOpencodeVersion,
+  opencodeVersion,
+  parseOpencodeVersion,
   readRequirementAnswers,
   rememberRequirementAnswer,
 } from "../requirements.ts"
@@ -34,6 +42,11 @@ function machineWith(tools: Record<string, string>): CommandRunner {
   }
 }
 
+/** The manifest of the npm registry, for the version of OpenCode that is out. */
+function npmRegistry(version: string): string {
+  return JSON.stringify({ name: "opencode-ai", version })
+}
+
 /** A machine with every tool that the wizard needs. */
 const everything = {
   "git --version": "git version 2.43.0",
@@ -41,6 +54,9 @@ const everything = {
   "curl --version": "curl 8.5.0",
   "docker --version": "Docker version 27.1.1, build 1234abcd",
   "node --version": "v22.6.0",
+  "opencode --version": "opencode v2.6.1",
+  [OPENCODE_LOCAL_VERSION_COMMAND]: "opencode v2.6.1",
+  [OPENCODE_LATEST_COMMAND]: npmRegistry("2.6.1"),
 }
 
 function temporaryDirectory(): string {
@@ -50,7 +66,7 @@ function temporaryDirectory(): string {
 describe("the requirements of the machine", () => {
   it("finds every tool of a machine that has them all", async () => {
     const checks = await checkRequirements(machineWith(everything), { uid: 0 })
-    expect(checks.length).toBe(6)
+    expect(checks.length).toBe(7)
     expect(checks.filter((check) => !check.present).length).toBe(0)
     expect(checks.map((check) => check.key)).toEqual([
       "git",
@@ -58,10 +74,15 @@ describe("the requirements of the machine", () => {
       "curl",
       "docker",
       "typescript",
+      "opencode",
       "root",
     ])
     const docker = checks.find((check) => check.key === "docker")
     expect(docker?.detail).toContain("27.1.1")
+    const opencode = checks.find((check) => check.key === "opencode")
+    expect(opencode?.detail).toContain("2.6.1")
+    expect(opencode?.detail).toContain("the latest version is 2.6.1")
+    expect(opencode?.outdated).toBe(false)
   })
 
   it("names the tool that is missing with the command that installs it", async () => {
@@ -146,6 +167,157 @@ describe("the requirements of the machine", () => {
     expect(install.detail).toContain(NODE_INSTALL_COMMAND)
   })
 
+  it("reads the version of OpenCode the way the vendor prints it", () => {
+    expect(parseOpencodeVersion("opencode v2.6.1")).toBe("2.6.1")
+    expect(parseOpencodeVersion("opencode 2.6.1")).toBe("2.6.1")
+    expect(parseOpencodeVersion("2.6.1")).toBe("2.6.1")
+    expect(parseOpencodeVersion("opencode")).toBeUndefined()
+    expect(parseOpencodeVersion("")).toBeUndefined()
+  })
+
+  it("compares the versions of OpenCode as numbers and not as text", () => {
+    expect(compareVersions("2.6.1", "2.6.1")).toBe(0)
+    expect(compareVersions("2.6.1", "2.7.0")).toBeLessThan(0)
+    expect(compareVersions("2.10.0", "2.9.0")).toBeGreaterThan(0)
+    expect(compareVersions("3.0.0", "2.99.99")).toBeGreaterThan(0)
+    expect(compareVersions("1.2.3", "1.2.4")).toBeLessThan(0)
+  })
+
+  it("finds OpenCode on the PATH or in the folder of the installer", async () => {
+    const onPath = await checkRequirements(machineWith(everything), { uid: 0 })
+    const check = onPath.find((item) => item.key === "opencode")
+    expect(check?.present).toBe(true)
+    expect(check?.question).toBe("May OpenCode be installed with the official installer?")
+    expect(check?.installCommand).toBe(OPENCODE_INSTALL_COMMAND)
+    expect(check?.installCommand).toContain("https://opencode.ai/install")
+
+    // The installer of OpenCode puts the binary into ~/.opencode/bin, and a
+    // non-interactive shell does not always have that folder on its PATH.
+    const tools: Record<string, string> = { ...everything }
+    delete tools["opencode --version"]
+    const local = await checkRequirements(machineWith(tools), { uid: 0 })
+    const localCheck = local.find((item) => item.key === "opencode")
+    expect(localCheck?.present).toBe(true)
+    expect(localCheck?.detail).toContain("2.6.1")
+  })
+
+  it("reports OpenCode as missing when there is none", async () => {
+    const tools: Record<string, string> = { ...everything }
+    delete tools["opencode --version"]
+    delete tools[OPENCODE_LOCAL_VERSION_COMMAND]
+    const checks = await checkRequirements(machineWith(tools), { uid: 0 })
+    const missing = checks.filter((check) => !check.present)
+    expect(missing.map((check) => check.key)).toEqual(["opencode"])
+    const described = describeRequirement(missing[0]!)
+    expect(described).toContain("OpenCode is missing")
+    expect(described).toContain(OPENCODE_INSTALL_COMMAND)
+    // The registry was asked all the same, and its version is reported.
+    expect(checks.find((check) => check.key === "opencode")?.detail).toContain(
+      "the latest version is 2.6.1",
+    )
+  })
+
+  it("degrades to an unknown latest version when the registry of npm does not answer", async () => {
+    const base = machineWith(everything)
+    const runner: CommandRunner = async (command) => {
+      if (command === OPENCODE_LATEST_COMMAND) {
+        return { ok: false, exitCode: 7, output: "curl: (7) Failed to connect", timedOut: false }
+      }
+      return base(command)
+    }
+    const checks = await checkRequirements(runner, { uid: 0 })
+    const opencode = checks.find((check) => check.key === "opencode")
+    // The check does not fail when the network does: OpenCode is there, and
+    // the latest version is unknown.
+    expect(opencode?.present).toBe(true)
+    expect(opencode?.detail).toContain("the latest version is unknown")
+    // An unknown latest version is not an older one: the wizard does not ask.
+    expect(opencode?.outdated).toBe(false)
+  })
+
+  it("degrades to an unknown latest version when the registry answers with something else", async () => {
+    const latest = await latestOpencodeVersion(machineWith({ [OPENCODE_LATEST_COMMAND]: "not json" }))
+    expect(latest.ok).toBe(false)
+    expect(latest.detail).toBe("the latest version is unknown")
+    const empty = await latestOpencodeVersion(
+      machineWith({ [OPENCODE_LATEST_COMMAND]: JSON.stringify({ name: "opencode-ai" }) }),
+    )
+    expect(empty.ok).toBe(false)
+  })
+
+  it("asks about OpenCode when it is older than the latest version", async () => {
+    const tools = { ...everything, [OPENCODE_LATEST_COMMAND]: npmRegistry("2.7.0") }
+    const checks = await checkRequirements(machineWith(tools), { uid: 0 })
+    const opencode = checks.find((check) => check.key === "opencode")
+    expect(opencode?.present).toBe(true)
+    expect(opencode?.outdated).toBe(true)
+    const described = describeRequirement(opencode!)
+    expect(described).toContain("older than the latest version")
+    expect(described).toContain("2.6.1")
+    expect(described).toContain("2.7.0")
+    expect(described).toContain(OPENCODE_INSTALL_COMMAND)
+    // The question is the same as the one for a missing OpenCode.
+    expect(opencode?.question).toBe("May OpenCode be installed with the official installer?")
+  })
+
+  it("installs OpenCode with the official installer and reports the version", async () => {
+    const commands: string[] = []
+    const runner: CommandRunner = async (command) => {
+      commands.push(command)
+      if (command === OPENCODE_INSTALL_COMMAND) {
+        return { ok: true, exitCode: 0, output: "Downloading OpenCode 2.7.0...", timedOut: false }
+      }
+      // The binary is not on the PATH of the shell that ran the installer,
+      // but the machine finds it in ~/.opencode/bin.
+      if (command === "opencode --version") {
+        return { ok: false, exitCode: 127, output: "opencode --version: command not found", timedOut: false }
+      }
+      return { ok: true, exitCode: 0, output: "opencode v2.7.0", timedOut: false }
+    }
+    const install = await installOpencodeOfficial(runner)
+    expect(install.ok).toBe(true)
+    expect(commands[0]).toBe(OPENCODE_INSTALL_COMMAND)
+    expect(install.detail).toContain("installed")
+    expect(install.detail).toContain("2.7.0")
+  })
+
+  it("says that the installer of OpenCode failed and shows its output", async () => {
+    const runner: CommandRunner = async (command) => {
+      if (command === OPENCODE_INSTALL_COMMAND) {
+        return { ok: false, exitCode: 1, output: "curl: (6) could not resolve opencode.ai", timedOut: false }
+      }
+      return machineWith(everything)(command)
+    }
+    const install = await installOpencodeOfficial(runner)
+    expect(install.ok).toBe(false)
+    expect(install.detail).toContain("failed")
+    expect(install.detail).toContain("curl: (6) could not resolve opencode.ai")
+  })
+
+  it("says that OpenCode was installed when the machine does not find it yet", async () => {
+    const runner: CommandRunner = async (command) => {
+      if (command === OPENCODE_INSTALL_COMMAND) {
+        return { ok: true, exitCode: 0, output: "Downloading OpenCode 2.7.0...", timedOut: false }
+      }
+      // Neither the PATH nor ~/.opencode/bin has the binary yet.
+      if (command === "opencode --version" || command === OPENCODE_LOCAL_VERSION_COMMAND) {
+        return { ok: false, exitCode: 127, output: `${command}: command not found`, timedOut: false }
+      }
+      return machineWith(everything)(command)
+    }
+    const install = await installOpencodeOfficial(runner)
+    expect(install.ok).toBe(false)
+    expect(install.detail).toContain("does not find it yet")
+  })
+
+  it("finds the version of OpenCode in the folder of the installer when the PATH does not have it", async () => {
+    const tools: Record<string, string> = { ...everything }
+    delete tools["opencode --version"]
+    const version = await opencodeVersion(machineWith(tools))
+    expect(version.ok).toBe(true)
+    expect(version.version).toBe("2.6.1")
+  })
+
   it("remembers the answers of the human", () => {
     const stateDir = temporaryDirectory()
     expect(readRequirementAnswers(stateDir).docker).toBeUndefined()
@@ -153,5 +325,14 @@ describe("the requirements of the machine", () => {
     const answers = readRequirementAnswers(stateDir)
     expect(answers.docker?.answer).toBe("no")
     expect(answers.docker?.at).toBe("2026-12-17T10:00:00.000Z")
+  })
+
+  it("remembers the answer about OpenCode like the answers to the other requirements", () => {
+    const stateDir = temporaryDirectory()
+    expect(readRequirementAnswers(stateDir).opencode).toBeUndefined()
+    rememberRequirementAnswer(stateDir, "opencode", "yes", new Date("2026-12-18T10:00:00Z"))
+    const answers = readRequirementAnswers(stateDir)
+    expect(answers.opencode?.answer).toBe("yes")
+    expect(answers.opencode?.at).toBe("2026-12-18T10:00:00.000Z")
   })
 })

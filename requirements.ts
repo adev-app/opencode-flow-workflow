@@ -17,7 +17,7 @@ import { runShell, type CommandRunner } from "./runner.ts"
  */
 
 /** The things that the machine needs. */
-export type RequirementKey = "git" | "openssl" | "curl" | "docker" | "typescript" | "root"
+export type RequirementKey = "git" | "openssl" | "curl" | "docker" | "typescript" | "opencode" | "root"
 
 /** The keys of the requirements, in the order in which they are checked. */
 export const REQUIREMENT_KEYS: RequirementKey[] = [
@@ -26,6 +26,7 @@ export const REQUIREMENT_KEYS: RequirementKey[] = [
   "curl",
   "docker",
   "typescript",
+  "opencode",
   "root",
 ]
 
@@ -36,6 +37,7 @@ export const REQUIREMENT_ACTIONS: Record<RequirementKey, string> = {
   curl: "requirement curl",
   docker: "requirement docker",
   typescript: "requirement typescript runtime",
+  opencode: "requirement opencode",
   root: "requirement root user",
 }
 
@@ -49,6 +51,8 @@ export const REQUIREMENT_COMMANDS = {
   node: "node --version",
   deno: "deno --version",
   npx: "npx --version",
+  opencode: "opencode --version",
+  opencodeLocal: '"$HOME/.opencode/bin/opencode" --version',
 } as const
 
 /** The official installation of Docker. */
@@ -58,6 +62,27 @@ export const DOCKER_INSTALL_COMMAND =
 /** The official script of Node. */
 export const NODE_INSTALL_COMMAND =
   "curl -fsSL https://nodejs.org/install.sh | bash -s -- --lts"
+
+/** The official installer of OpenCode. */
+export const OPENCODE_INSTALL_COMMAND = "curl -fsSL https://opencode.ai/install | bash"
+
+/** The command that says the version of the OpenCode that is on the PATH. */
+export const OPENCODE_VERSION_COMMAND = REQUIREMENT_COMMANDS.opencode
+
+/**
+ * The version command of the OpenCode that the installer of OpenCode puts
+ * into `~/.opencode/bin`.
+ *
+ * The binary of OpenCode does not always sit on the PATH of a non-interactive
+ * shell, so the check looks at both places.
+ */
+export const OPENCODE_LOCAL_VERSION_COMMAND = REQUIREMENT_COMMANDS.opencodeLocal
+
+/** The npm package of OpenCode, whose latest version the registry of npm names. */
+export const OPENCODE_NPM_PACKAGE = "opencode-ai"
+
+/** The command that asks the registry of npm for the latest version of OpenCode. */
+export const OPENCODE_LATEST_COMMAND = `curl -fsSL https://registry.npmjs.org/${OPENCODE_NPM_PACKAGE}/latest`
 
 /**
  * The version of Node that understands TypeScript without a flag.
@@ -90,6 +115,14 @@ export type RequirementCheck = {
   purpose: string
   /** True when the machine has it. */
   present: boolean
+  /**
+   * True when the thing is there but older than the latest published version.
+   *
+   * Only the requirements that know their latest version set it. Such a thing
+   * gets the same question as a missing one, because the wizard updates it
+   * with the same installation of its vendor.
+   */
+  outdated?: boolean
   /** What the machine says about it. */
   detail: string
   /** The question the wizard asks when the thing is missing. */
@@ -149,6 +182,81 @@ export function nodeUnderstandsTypescript(version: string): boolean {
   const minor = Number(match[2])
   if (major > NODE_TYPESCRIPT_MAJOR) return true
   return major === NODE_TYPESCRIPT_MAJOR && minor >= NODE_TYPESCRIPT_MINOR
+}
+
+/**
+ * The version of OpenCode, from an output like "opencode v2.6.1".
+ *
+ * The binary of OpenCode prints a "v" in front of the version, and the
+ * registry of npm prints none: both are read the same way, as a
+ * major.minor.patch version.
+ */
+export function parseOpencodeVersion(output: string): string | undefined {
+  const match = /v?(\d+)\.(\d+)\.(\d+)/.exec(output.trim())
+  if (!match?.[1] || !match[2] || !match[3]) return undefined
+  return `${match[1]}.${match[2]}.${match[3]}`
+}
+
+/**
+ * Compare two major.minor.patch versions.
+ *
+ * The parts are compared as numbers, so that 2.10.0 is newer than 2.9.0.
+ * It returns a negative number when the first one is older, 0 when they are
+ * the same, and a positive one when the first one is newer.
+ */
+export function compareVersions(a: string, b: string): number {
+  const left = a.split(".").map((part) => Number.parseInt(part, 10))
+  const right = b.split(".").map((part) => Number.parseInt(part, 10))
+  for (let i = 0; i < 3; i++) {
+    const first = Number.isInteger(left[i]) ? left[i]! : 0
+    const second = Number.isInteger(right[i]) ? right[i]! : 0
+    if (first !== second) return first < second ? -1 : 1
+  }
+  return 0
+}
+
+/**
+ * The version of OpenCode that the machine has.
+ *
+ * The check looks on the PATH first, and then at
+ * `~/.opencode/bin/opencode`, because the installer of OpenCode puts the
+ * binary there and a non-interactive shell does not always have that folder
+ * on its PATH.
+ */
+export async function opencodeVersion(
+  runner: CommandRunner = runShell,
+): Promise<{ ok: boolean; version?: string; detail: string }> {
+  const onPath = await versionOf(runner, OPENCODE_VERSION_COMMAND)
+  const found = onPath.ok ? onPath : await versionOf(runner, OPENCODE_LOCAL_VERSION_COMMAND)
+  if (!found.ok) return { ok: false, detail: "opencode is not on this machine" }
+  const version = parseOpencodeVersion(found.detail)
+  if (version) return { ok: true, version, detail: `opencode ${version}` }
+  // The binary answers, but not with a version that can be read: the machine
+  // has it all the same, and the wizard does not reinstall over it.
+  return { ok: true, detail: found.detail }
+}
+
+/**
+ * The latest version of OpenCode, from the registry of npm.
+ *
+ * The check never fails: a registry that does not answer leaves the latest
+ * version unknown, and the wizard keeps the version that the machine has.
+ */
+export async function latestOpencodeVersion(
+  runner: CommandRunner = runShell,
+): Promise<{ ok: boolean; version?: string; detail: string }> {
+  let manifest: unknown
+  try {
+    const result = await runner(OPENCODE_LATEST_COMMAND, { timeoutMs: 30_000 })
+    if (!result.ok) return { ok: false, detail: "the latest version is unknown" }
+    manifest = JSON.parse(result.output) as unknown
+  } catch {
+    return { ok: false, detail: "the latest version is unknown" }
+  }
+  const version = asRecord(manifest).version
+  const parsed = typeof version === "string" ? parseOpencodeVersion(version) : undefined
+  if (!parsed) return { ok: false, detail: "the latest version is unknown" }
+  return { ok: true, version: parsed, detail: `the latest version is ${parsed}` }
 }
 
 /**
@@ -265,6 +373,32 @@ export async function checkRequirements(
     manualSteps: [],
   })
 
+  const opencode = await opencodeVersion(runner)
+  const latest = await latestOpencodeVersion(runner)
+  const opencodeOutdated =
+    opencode.version !== undefined &&
+    latest.version !== undefined &&
+    compareVersions(opencode.version, latest.version) < 0
+  const opencodeDetail =
+    opencode.ok || latest.ok ? `${opencode.detail}, ${latest.detail}` : opencode.detail
+  checks.push({
+    key: "opencode",
+    name: "OpenCode",
+    purpose: "Without it the plugin has no OpenCode to run in, and the web UI of OpenCode has nothing to serve",
+    present: opencode.ok,
+    // OpenCode that is there but older than the latest version gets the same
+    // question as a missing one, because the wizard updates it with the same
+    // installer.
+    ...(opencode.ok ? { outdated: opencodeOutdated } : {}),
+    detail: opencodeDetail,
+    question: "May OpenCode be installed with the official installer?",
+    install: "vendor",
+    installCommand: OPENCODE_INSTALL_COMMAND,
+    // The installer of OpenCode puts the binary into the home folder, so it
+    // needs no root user and has no command of the distribution.
+    manualSteps: [],
+  })
+
   checks.push({
     key: "root",
     name: "the root user",
@@ -289,6 +423,10 @@ export async function checkRequirements(
  * so that the human knows what to do.
  */
 export function describeRequirement(check: RequirementCheck): string {
+  if (check.present && check.outdated === true) {
+    const update = check.installCommand ? ` Update it with: ${check.installCommand}` : ""
+    return `${check.name} is older than the latest version: ${check.detail}. ${check.purpose}.${update}`
+  }
   if (check.present) return `${check.name}: ${check.detail}`
   const command = check.installCommand ? ` Install it with: ${check.installCommand}` : ""
   const steps = check.installCommand ? "" : ` ${check.manualSteps.join(" ")}`
@@ -324,6 +462,30 @@ export async function installNodeOfficial(
     return { ok: false, detail: "Node was installed, but the machine does not find it yet." }
   }
   return { ok: true, detail: `Node was installed (${version.detail}).` }
+}
+
+/**
+ * Install OpenCode with the official installer of OpenCode.
+ *
+ * The installer puts the binary into `~/.opencode/bin`, so it needs no root
+ * user. The version afterwards comes from the binary that the machine finds,
+ * on the PATH or in that folder.
+ */
+export async function installOpencodeOfficial(
+  runner: CommandRunner = runShell,
+): Promise<{ ok: boolean; detail: string }> {
+  const result = await runner(OPENCODE_INSTALL_COMMAND, { timeoutMs: 900_000 })
+  if (!result.ok) {
+    return {
+      ok: false,
+      detail: `The official installer of OpenCode failed: ${result.output.trim()}`,
+    }
+  }
+  const version = await opencodeVersion(runner)
+  if (!version.ok) {
+    return { ok: false, detail: "OpenCode was installed, but the machine does not find it yet." }
+  }
+  return { ok: true, detail: `OpenCode was installed (${version.detail}).` }
 }
 
 /**
