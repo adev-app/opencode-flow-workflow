@@ -69,6 +69,28 @@ describe("the prompt of the implementer", () => {
     expect(prompt).not.toContain("FLOW_DEV_URL")
   })
 
+  it("names the variables of the container of the preview, and not their values", () => {
+    const prompt = buildImplementerPrompt(FLOW, [{ name: "unit", command: "npm test" }], {
+      url: "https://my-app.dev.local.test/",
+      host: "my-app.dev.local.test",
+      env: [
+        { name: "DATABASE_URL", source: "project" },
+        { name: "SESSION_SECRET", source: "machine" },
+      ],
+    })
+    expect(prompt).toContain("`DATABASE_URL`")
+    expect(prompt).toContain("`SESSION_SECRET`")
+    expect(prompt).toContain("the environment of the machine")
+    expect(prompt).toContain("only their names do")
+  })
+
+  it("tells the implementer that the plugin is the norm", () => {
+    const prompt = buildImplementerPrompt(FLOW, [{ name: "unit", command: "npm test" }])
+    expect(prompt).toContain("The plugin is the norm")
+    expect(prompt).toContain("you adapt the project")
+    expect(prompt).toContain("A change to the plugin is not part of the task")
+  })
+
   it("names the categories of the machine and what the project has to do with them", () => {
     const prompt = buildImplementerPrompt(
       FLOW,
@@ -168,6 +190,31 @@ describe("the prompt of the reviewer", () => {
     })
     expect(prompt).toContain("The machine requires no category of the tests")
     expect(prompt).not.toContain("- `<the category>`: accepted")
+  })
+
+  it("tells the reviewer that the plugin is the norm", () => {
+    const prompt = buildReviewerPrompt(FLOW, {
+      report: "the report",
+      tests: [],
+      checks: [],
+      diffStat: "the diff",
+      baseSha: "abc123",
+    })
+    expect(prompt).toContain("The rules of the machine")
+    expect(prompt).toContain("names the project and the place in the")
+    expect(prompt).toContain("You never ask for a change to the plugin")
+  })
+
+  it("says that a project that does not meet the criterion is adapted", () => {
+    const prompt = buildReviewerPrompt(FLOW, {
+      report: "the report",
+      tests: [],
+      checks: [],
+      diffStat: "the diff",
+      baseSha: "abc123",
+      requiredCategories: ["unit"],
+    })
+    expect(prompt).toContain("A project that does not meet this is a project that has to be adapted")
   })
 })
 

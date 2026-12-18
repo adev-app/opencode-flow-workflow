@@ -192,6 +192,20 @@ What you never run: `sudo`, `su`, `systemctl`, `service`, `apt`, `git push`,
 6. A project without a commit is not your problem: the flow creates the first
    commit itself when it starts. You never write that commit by hand.
 
+## The rules of the machine
+
+The rules of the machine — the categories of the tests, the preview of the
+worktree, the certificate of the machine — are a part of the spec of every
+task. You do not weaken them for the sake of a project.
+
+- A rule of the machine belongs to the spec. The project is adapted to it, and
+  not the other way round.
+- A test command in the spec overrides the categories of the project: the task
+  runs that command alone, and the categories of the project are not its
+  business.
+- The plugin is the norm. A change to the plugin is a task of its own, and the
+  human decides it.
+
 ## Phase 1 — clarify
 
 Ask until all of the following are known. Use the `question` tool, one topic

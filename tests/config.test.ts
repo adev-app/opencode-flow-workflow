@@ -106,6 +106,28 @@ describe("the three levels of the configuration", () => {
     expect(project.worktree.branchPrefix).toBe("project/")
   })
 
+  it("merges the variables of the preview field by field", () => {
+    const machine = mergeConfig(defaultConfig(), {
+      preview: {
+        env: { DATABASE_URL: "file:/machine.db", SESSION_SECRET: "${SESSION_SECRET}" },
+      },
+    })
+    const project = mergeConfig(machine, {
+      preview: { env: { DATABASE_URL: "file:/project.db" } },
+    })
+    // The value of the project is never overwritten, and the variable that
+    // the project says nothing about stays as it is.
+    expect(project.preview.env).toEqual({
+      DATABASE_URL: "file:/project.db",
+      SESSION_SECRET: "${SESSION_SECRET}",
+    })
+  })
+
+  it("takes only a string as the value of a variable of the preview", () => {
+    const config = mergeConfig(defaultConfig(), { preview: { env: { PORT: 3000 } } })
+    expect(config.preview.env?.PORT).toBeUndefined()
+  })
+
   it("takes the models of the machine without losing the other ones", () => {
     const config = mergeConfig(defaultConfig(), { models: { implementer: "a/b" } })
     expect(config.models.implementer).toBe("a/b")

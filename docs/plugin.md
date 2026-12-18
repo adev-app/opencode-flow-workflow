@@ -34,6 +34,31 @@ bash install.sh --wizard            # also set the machine up, with questions
 
 Every round keeps the context of its session. A new task gets new sessions.
 
+## The plugin is the norm
+
+The plugin, its agents and the rules of the machine are the norm. The projects
+are adapted to them, and not the other way round.
+
+- When a rule of the machine is not met by a project, the project is adapted:
+  its configuration, its code, its tests. A missing category of the tests, a
+  suite that does not run against the preview and a build that does not fit
+  the preview runtime are all work on the project.
+- A change to the plugin is a task of its own. The human decides it, and the
+  implementer names it in the report when a rule of the machine cannot be met
+  by the project.
+
+The three roles carry the rule in the words of the global agents:
+
+| Agent | The rule |
+| --- | --- |
+| `orchestrator` | The rules of the machine are a part of the spec. The orchestrator does not weaken a rule of the machine for the sake of a project, and it knows that a test command in the spec overrides the categories of the project |
+| `implementer` | The implementer adapts the project — its configuration, its code, its tests — when a rule of the machine is not met. A change to the plugin is not part of the task: it is a task of its own that the implementer names in the report |
+| `reviewer` | A finding names the project and the place in the project where the rule of the machine is not met. The reviewer never asks for a change to the plugin for a rule that the machine sets |
+
+The rule of the categories is the rule of the machine that the pipeline
+enforces: the criterion of the categories goes into the spec of every task and
+onto the checklist of the reviewer.
+
 ## The tools
 
 | Tool | Who calls it | What it does |
@@ -130,7 +155,8 @@ The conventions and the `AGENTS.md` name the variables of the preview
 (`FLOW_DEV_URL`, `FLOW_DEV_HOST`, `FLOW_PROXY_CA`, `NODE_EXTRA_CA_CERTS`,
 `SSL_CERT_FILE`, `CURL_CA_BUNDLE`), the categories of the tests of the
 project, and say that the e2e tests of the project
-run against `FLOW_DEV_URL`.
+run against `FLOW_DEV_URL`. They name the variables of the container of the
+preview as well, the ones of `preview.env`.
 
 ## The markers
 
@@ -195,7 +221,11 @@ the defaults of the code.
     "startCommand": "npm run start",
     "port": 3000,
     "readyPath": "/",
-    "timeoutMs": 300000
+    "timeoutMs": 300000,
+    "env": {
+      "DATABASE_URL": "file:/app/prisma/dev.db",
+      "SESSION_SECRET": "${SESSION_SECRET}"
+    }
   },
   "setup": {
     "domain": "local.test",
@@ -317,7 +347,7 @@ Categories the reviewer accepted: unit, e2e
 ### The rules of the agents
 
 The three roles carry the rule of the categories, in the words of the global
-agents:
+agents. The rule itself is in "The plugin is the norm" above.
 
 | Agent | The rule |
 | --- | --- |
@@ -871,8 +901,46 @@ Every key is optional, and the project wins over the detection.
 | `port` | The port the server of the container listens on | detected |
 | `readyPath` | The path that has to answer before the preview is registered | `/` |
 | `timeoutMs` | The milliseconds the preview may take to become ready | 300000 |
+| `env` | The variables of the preview. They reach the container | none |
 
-### The two hostnames
+### The environment of the preview
+
+`preview.env` gives the container of the preview its environment. Every
+project with a database, a secret or an address of its own needs it.
+
+```jsonc
+// .opencode/flow.json of the project
+"preview": {
+  "env": {
+    "DATABASE_URL": "file:/app/prisma/dev.db",
+    "SESSION_SECRET": "${SESSION_SECRET}"
+  }
+}
+```
+
+- A value is either a literal of the configuration of the project, or the name
+  of a variable of the environment of the machine in the form `${NAME}`. The
+  environment of the machine is the environment of the server of OpenCode: a
+  secret of the machine belongs there and not in the repository.
+- The variables are merged field by field: a variable that the project names
+  wins over the one of the machine, and a variable that the project says
+  nothing about stays as it is.
+- The values reach the container of the preview and nowhere else. They go
+  into a file of the state directory of the machine, with the mode 0600, and
+  not into a command line, where every process of the machine could read
+  them. The file goes away with the container that was made of it.
+- A secret never enters a report, a log or a prompt. The names of the
+  variables do: the prompt of the workers and the report of the flow name
+  them, and the place their values come from.
+- A variable of the machine that is not there does not reach the container,
+  and the flow names it: the preview would run without it.
+- A name that is not the name of a variable, and a value with a line break in
+  it, are refused: they are named in the report of the flow.
+
+The variables of a project are named in the conventions of the project, and
+the scaffolding writes them there.
+
+## The two hostnames
 
 | Host | What it serves | When it lives |
 | --- | --- | --- |

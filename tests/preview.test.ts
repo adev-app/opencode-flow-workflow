@@ -5,6 +5,7 @@ import { dirname, join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import {
   containerNameOf,
+  describePreviewEnv,
   detectStack,
   findFreePort,
   generateDockerfile,
@@ -12,9 +13,11 @@ import {
   preferredPortOf,
   previewContextFor,
   previewEnv,
+  previewEnvVariables,
   projectNameOf,
   readPreviewRecord,
   removeUnusedPreviewImages,
+  resolvePreviewEnv,
   stackWithOverride,
   startPreview,
   stopPreview,
@@ -73,17 +76,20 @@ async function startServer(status = 200): Promise<{ port: number; stop: () => Pr
  * It keeps the Dockerfile and the content of the build context of every
  * build, so that a test can look at what the image is really made of. It
  * also keeps the containers that are there, so that the sweep of the
- * previews sees what a real machine would see.
+ * previews sees what a real machine would see, and the file of the variables
+ * of every container that was created.
  */
 function stubbedDocker(answers: Record<string, CommandResult> = {}): {
   runner: CommandRunner
   calls: string[]
   dockerfiles: string[]
   contexts: string[]
+  envFiles: string[]
 } {
   const calls: string[] = []
   const dockerfiles: string[] = []
   const contexts: string[] = []
+  const envFiles: string[] = []
   const containers = new Set<string>()
   const runner: CommandRunner = async (command) => {
     calls.push(command)
@@ -96,6 +102,10 @@ function stubbedDocker(answers: Record<string, CommandResult> = {}): {
     if (command.startsWith("docker create")) {
       const name = /--name '([^']*)'/.exec(command)?.[1]
       if (name) containers.add(name)
+      // The file of the variables is read while the container is created: it
+      // goes away with it.
+      const variables = /--env-file '([^']*)'/.exec(command)?.[1]
+      if (variables && existsSync(variables)) envFiles.push(readFileSync(variables, "utf8"))
     }
     if (command.startsWith("docker rm --force")) {
       const name = /'([^']*)'$/.exec(command)?.[1]
@@ -114,7 +124,7 @@ function stubbedDocker(answers: Record<string, CommandResult> = {}): {
     }
     return { ok: true, exitCode: 0, output: "", timedOut: false }
   }
-  return { runner, calls, dockerfiles, contexts }
+  return { runner, calls, dockerfiles, contexts, envFiles }
 }
 
 describe("the stack of a project", () => {
@@ -980,5 +990,136 @@ describe("the detection of the stack per build", () => {
 
     expect(contexts[0]).toContain("dist")
     expect(dockerfiles[0]).not.toContain("RUN npm run build")
+  })
+})
+
+describe("the environment of the preview", () => {
+  /** A project with a web app, and the state directory of the machine. */
+  function withProject(): { directory: string; stateDir: string } {
+    const stateDir = mkdtempSync(join(tmpdir(), "flow-state-"))
+    const directory = project({
+      "package.json": JSON.stringify({ scripts: { build: "next build" } }),
+    })
+    return { directory, stateDir }
+  }
+
+  it("gives the variables of the project to the container", async () => {
+    const server = await startServer()
+    const { directory, stateDir } = withProject()
+    const { runner, calls, envFiles } = stubbedDocker()
+
+    const result = await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      override: { env: { DATABASE_URL: "file:/app/prisma/dev.db" } },
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(result.ok).toBe(true)
+    // The values of the variables never come into a command line.
+    const create = calls.find((call) => call.startsWith("docker create"))
+    expect(create).toContain("--env-file")
+    expect(create).not.toContain("DATABASE_URL")
+    // The container gets the variable.
+    expect(envFiles[0]).toContain("DATABASE_URL=file:/app/prisma/dev.db")
+  })
+
+  it("takes the value of a variable from the environment of the machine", async () => {
+    const server = await startServer()
+    const { directory, stateDir } = withProject()
+    const { runner, envFiles } = stubbedDocker()
+
+    const result = await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      override: { env: { SESSION_SECRET: "${SESSION_SECRET}" } },
+      machineEnv: { SESSION_SECRET: "the-secret-of-the-machine" },
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(result.ok).toBe(true)
+    expect(envFiles[0]).toContain("SESSION_SECRET=the-secret-of-the-machine")
+    // The variable is named, and its value is not.
+    expect(result.env).toEqual([{ name: "SESSION_SECRET", source: "machine" }])
+    expect(JSON.stringify(result)).not.toContain("the-secret-of-the-machine")
+  })
+
+  it("keeps the value of a variable out of the report", () => {
+    const variables = previewEnvVariables({
+      DATABASE_URL: "file:/app/prisma/dev.db",
+      SESSION_SECRET: "${SESSION_SECRET}",
+    })
+    const text = describePreviewEnv(variables)
+    expect(text).toContain("`DATABASE_URL`")
+    expect(text).toContain("the configuration of the project")
+    expect(text).toContain("`SESSION_SECRET`")
+    expect(text).toContain("the environment of the machine")
+    // A value never comes into the report: only the name and the place of it.
+    expect(text).not.toContain("file:/app/prisma/dev.db")
+  })
+
+  it("names a variable that the environment of the machine does not have", async () => {
+    const server = await startServer()
+    const { directory, stateDir } = withProject()
+    const { runner, envFiles } = stubbedDocker()
+
+    const result = await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      override: { env: { SESSION_SECRET: "${SESSION_SECRET}" } },
+      machineEnv: {},
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    expect(result.ok).toBe(true)
+    // The preview runs without the variable, and the flow is told about it.
+    expect(result.missingEnv).toEqual(["SESSION_SECRET"])
+    expect(result.envProblems?.join(" ")).toContain("SESSION_SECRET")
+    expect(envFiles.length).toBe(0)
+  })
+
+  it("refuses a name that is not the name of a variable", () => {
+    const env = resolvePreviewEnv({ "not a name": "a value" })
+    expect(env.values).toEqual({})
+    expect(env.problems.join(" ")).toContain("not a name")
+  })
+
+  it("forgets the file of the variables when the container is made", async () => {
+    const server = await startServer()
+    const { directory, stateDir } = withProject()
+    const { runner, calls } = stubbedDocker()
+
+    await startPreview({
+      projectDir: directory,
+      project: "my-app",
+      kind: "development",
+      override: { env: { DATABASE_URL: "file:/app/prisma/dev.db" } },
+      domain: DOMAIN,
+      devDomain: DEV_DOMAIN,
+      stateDir,
+      runner,
+      port: server.port,
+    })
+
+    const create = calls.find((call) => call.startsWith("docker create"))
+    const file = /--env-file '([^']*)'/.exec(create ?? "")?.[1]
+    expect(file).toBeTruthy()
+    // The values of the machine do not stay on the machine.
+    expect(existsSync(file!)).toBe(false)
   })
 })

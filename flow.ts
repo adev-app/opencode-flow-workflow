@@ -696,7 +696,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       override: config.preview,
     })
     const previewInfo: PreviewInfo | undefined = preview
-      ? { url: preview.url, host: preview.host }
+      ? { url: preview.url, host: preview.host, env: preview.env }
       : undefined
 
     // ------------------------------------------------------- implement, verify
@@ -1089,6 +1089,22 @@ async function buildDevelopmentPreview(
     config,
     `[flow ${flow.id}] The preview of the worktree is at ${result.url}. The tests of the project run against it.`,
   )
+  // The variables of the preview are named, and never their values: a value
+  // of the machine is a secret.
+  const variables = result.env ?? []
+  if (variables.length > 0) {
+    await sendUpdate(
+      ctx,
+      flow,
+      config,
+      `[flow ${flow.id}] The preview of the worktree runs with these variables: ${variables
+        .map((variable) => variable.name)
+        .join(", ")}.`,
+    )
+  }
+  for (const problem of result.envProblems ?? []) {
+    await sendUpdate(ctx, flow, config, `[flow ${flow.id}] ${problem}`)
+  }
   return { env: previewEnv(preview), detail: result.url ?? preview.url }
 }
 

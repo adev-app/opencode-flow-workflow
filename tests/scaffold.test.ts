@@ -122,4 +122,26 @@ describe("the scaffolding of a project", () => {
     // stack.
     expect(config.preview.stack).toBeUndefined()
   })
+
+  it("names the variables of the preview in the conventions of the project", () => {
+    const directory = project()
+    mkdirSync(join(directory, ".opencode"), { recursive: true })
+    writeFileSync(
+      join(directory, ".opencode", "flow.json"),
+      JSON.stringify({
+        preview: { env: { DATABASE_URL: "file:/app/prisma/dev.db", SESSION_SECRET: "${SESSION_SECRET}" } },
+      }),
+    )
+    scaffoldProject(directory)
+
+    const conventions = readFileSync(
+      join(directory, ".opencode", "skills", "project-conventions", "SKILL.md"),
+      "utf8",
+    )
+    expect(conventions).toContain("preview.env")
+    expect(conventions).toContain("`DATABASE_URL`")
+    expect(conventions).toContain("`SESSION_SECRET`")
+    // The values of the variables never come into the conventions.
+    expect(conventions).not.toContain("file:/app/prisma/dev.db")
+  })
 })

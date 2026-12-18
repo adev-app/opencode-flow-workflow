@@ -48,6 +48,17 @@ machine. A test that needs the application reads the URL of the preview from
 
 A test that starts a server of its own does not test the preview.
 
+## The environment of the preview
+
+The container of the preview runs with the variables of `preview.env` in
+`.opencode/flow.json`. A value is a literal of the configuration of the
+project, or `${NAME}` for a variable of the environment of the machine.
+
+{{PREVIEW_ENV}}
+
+A secret belongs in the environment of the machine and not in the repository.
+The values never enter a report, a log or a prompt: only their names do.
+
 ## The categories of the tests
 
 {{CATEGORIES}}

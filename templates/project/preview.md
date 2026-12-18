@@ -21,6 +21,13 @@ The test command of the project runs with these variables in the environment:
 - `FLOW_PROXY_CA` — the certificate of the machine
 - `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE` — the certificate of the machine
 
+## The environment of the preview
+
+The container of the preview runs with the variables of `preview.env` in
+`.opencode/flow.json`. A value is a literal of the configuration of the
+project, or `${NAME}` for a variable of the environment of the machine. The
+values never enter a report, a log or a prompt: only their names do.
+
 ## The categories of the tests
 
 {{CATEGORIES}}

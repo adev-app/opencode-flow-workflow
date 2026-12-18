@@ -141,6 +141,31 @@ export type PreviewConfig = {
   readyPath?: string
   /** The milliseconds the preview may take to become ready. */
   timeoutMs?: number
+  /**
+   * The variables of the preview. They reach the container of the preview.
+   *
+   * A value is a literal of the configuration of the project, or the name of
+   * a variable of the environment of the machine in the form `${NAME}`. The
+   * values of the machine are secrets: they never enter a report, a log or a
+   * prompt.
+   */
+  env?: Record<string, string>
+}
+
+/**
+ * Where the value of a variable of the preview comes from.
+ *
+ * `project` is a literal of the configuration of the project, `machine` is a
+ * variable of the environment of the machine.
+ */
+export type PreviewEnvSource = "project" | "machine"
+
+/** One variable of the preview, without its value. */
+export type PreviewEnvVar = {
+  /** The name of the variable. */
+  name: string
+  /** Where the value of the variable comes from. */
+  source: PreviewEnvSource
 }
 
 export type FlowConfig = {
@@ -237,6 +262,8 @@ export type PreviewInfo = {
   url: string
   /** The hostname of the preview. */
   host: string
+  /** The variables of the preview, without their values. */
+  env?: PreviewEnvVar[]
 }
 
 /** One preview server of one project, reachable under its own hostname. */

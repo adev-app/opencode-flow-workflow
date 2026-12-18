@@ -22,6 +22,10 @@ import type { FlowSpec, TestCommand, TestOutcome } from "./types.ts"
  * category of a project has to do are in it: the tests exist, they run
  * against the preview of the worktree, and they check the behaviour of the
  * project.
+ *
+ * The criterion keeps its meaning: a project that does not meet it is a
+ * project that has to be adapted. The change belongs to the project, and not
+ * to the plugin.
  */
 export function testCategoryCriterion(required: string[], categories: TestCommand[]): string {
   const missing = missingCategories(required, categories)
@@ -29,7 +33,7 @@ export function testCategoryCriterion(required: string[], categories: TestComman
     missing.length === 0
       ? ""
       : ` The categories that the project does not have yet (${missing.join(", ")}) are built.`
-  return `The tests of every category that the machine requires (${required.join(", ")}) exist, run against the preview of the worktree (the local domain of the machine, the URL in FLOW_DEV_URL) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts.${built}`
+  return `The tests of every category that the machine requires (${required.join(", ")}) exist, run against the preview of the worktree (the local domain of the machine, the URL in FLOW_DEV_URL) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts. A project that does not meet this is a project that has to be adapted: the change belongs to the project, not to the plugin.${built}`
 }
 
 /**
