@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { defaultConfig, mergeConfig, parseModelRef, parseTestCategories, slugify, testCategoriesOf } from "../config.ts"
+import {
+  defaultConfig,
+  mergeConfig,
+  parseModelRef,
+  parseTestCategories,
+  requiredCategoriesOfAnswer,
+  slugify,
+  testCategoriesOf,
+} from "../config.ts"
 
 describe("the three levels of the configuration", () => {
   it("merges the fields of the machine over the defaults of the code", () => {
@@ -82,5 +90,24 @@ describe("the three levels of the configuration", () => {
       variant: "variant",
     })
     expect(parseModelRef("grok-code")).toBeUndefined()
+  })
+})
+
+describe("the answer about the categories of the tests", () => {
+  it("takes the names of the categories", () => {
+    const answer = requiredCategoriesOfAnswer(["unit", "e2e", "e2e", "not a name"])
+    expect(answer.ok).toBe(true)
+    if (answer.ok) expect(answer.value).toEqual(["unit", "e2e"])
+  })
+
+  it("takes an empty list: the rule of the categories is off", () => {
+    const answer = requiredCategoriesOfAnswer([])
+    expect(answer.ok).toBe(true)
+    if (answer.ok) expect(answer.value).toEqual([])
+  })
+
+  it("refuses a value that is not a list of names", () => {
+    expect(requiredCategoriesOfAnswer("unit").ok).toBe(false)
+    expect(requiredCategoriesOfAnswer(["not a name"]).ok).toBe(false)
   })
 })

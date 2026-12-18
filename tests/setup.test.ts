@@ -177,6 +177,36 @@ describe("the validation of the wizard", () => {
     expect(questions[0]?.key).toBe("webUiPassword")
     expect(questions[0]?.reason).toContain("8 characters")
   })
+
+  it("takes the categories of the tests that the machine requires", () => {
+    const { values, questions } = validateAnswers({
+      requiredTestCategories: ["unit", "e2e", "e2e", "not a name"],
+    })
+    expect(questions.length).toBe(0)
+    // A name that is not a name and a name that comes twice are dropped, like
+    // the tool `flow_setup` drops them.
+    expect(values.requiredTestCategories).toEqual(["unit", "e2e"])
+  })
+
+  it("says that a list of names that are not names is not accepted", () => {
+    const { values, questions } = validateAnswers({ requiredTestCategories: ["not a name"] })
+    expect(questions.length).toBe(1)
+    expect(questions[0]?.key).toBe("requiredTestCategories")
+    expect(values.requiredTestCategories).toBeUndefined()
+  })
+
+  it("takes an empty list of categories: the rule of the categories is off", () => {
+    const { values, questions } = validateAnswers({ requiredTestCategories: [] })
+    expect(questions.length).toBe(0)
+    expect(values.requiredTestCategories).toEqual([])
+  })
+
+  it("says that a value that is not a list of categories is not accepted", () => {
+    const { values, questions } = validateAnswers({ requiredTestCategories: "unit" })
+    expect(questions.length).toBe(1)
+    expect(questions[0]?.key).toBe("requiredTestCategories")
+    expect(values.requiredTestCategories).toBeUndefined()
+  })
 })
 
 describe("the merge of the settings of the machine", () => {

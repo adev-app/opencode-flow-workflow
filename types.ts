@@ -105,6 +105,14 @@ export type SetupConfig = {
   githubAccount?: string
   /** The organization of GitHub that the token of the machine belongs to. */
   githubOrganization?: string
+  /**
+   * The categories of the tests that every project of the machine has.
+   *
+   * They are a rule of the machine and not a wish of a project: the plugin
+   * appends the criterion of the categories to the spec of a task whose
+   * project has more than the category `unit`.
+   */
+  requiredTestCategories?: string[]
 }
 
 export type FlowLimits = {
@@ -186,6 +194,8 @@ export type FlowRecord = {
   testCommand?: string
   /** The categories of the tests of the project. */
   testCategories?: TestCommand[]
+  /** The categories of the tests that the machine requires. */
+  requiredTestCategories?: string[]
   /** The URL of the development preview of the worktree, when it is there. */
   previewUrl?: string
   /** The URL of the production preview of the project, when it is there. */
