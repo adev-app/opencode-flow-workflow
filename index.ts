@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { FLOW_STATE_DIR, loadConfig, loadMachineConfig, parseModelRef, parseRequiredTestCategories, requiredCategoriesOfAnswer, slugify } from "./config.ts"
+import { FLOW_STATE_DIR, loadConfig, loadMachineConfig, parseModelRef, requiredCategoriesOfAnswer, slugify } from "./config.ts"
 import { runFlow } from "./flow.ts"
 import {
   cloneRepository,
@@ -205,10 +205,14 @@ function setupAnswersFromInput(values: Record<string, unknown>): SetupAnswers {
   if (webUiAddress !== undefined) answers.webUiAddress = webUiAddress
   const webUiPort = text("webUiPort")
   if (webUiPort !== undefined) answers.webUiPort = Number(webUiPort)
+  // The categories of the tests are read with the same rule as the setup of
+  // the machine reads them: what the tool accepts, the setup accepts too.
+  // A list that is not accepted is left out, so that it never turns the
+  // rule of the categories off by accident.
   const categories = values.requiredTestCategories
-  if (Array.isArray(categories)) {
-    const parsed = parseRequiredTestCategories(categories)
-    if (parsed) answers.requiredTestCategories = parsed
+  if (categories !== undefined && categories !== null) {
+    const answer = requiredCategoriesOfAnswer(categories)
+    if (answer.ok) answers.requiredTestCategories = answer.value
   }
   return answers
 }
@@ -636,7 +640,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
             type: "array",
             items: { type: "string" },
             description:
-              "The categories of the tests that every project of the machine has. unit, e2e, integration and system by default",
+              "The categories of the tests that every project of the machine has. unit, e2e, integration and system by default. An empty list switches the rule of the categories off",
           },
         },
         additionalProperties: false,
