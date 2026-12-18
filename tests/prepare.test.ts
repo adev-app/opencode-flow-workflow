@@ -212,6 +212,19 @@ describe("the e2e suite of a project", () => {
     expect(report.e2e.usesPreview).toBe(true)
     expect(formatPrepareReport(report)).toContain("runs against the preview of the worktree")
   })
+
+  it("names the change when the configuration file names no base URL", () => {
+    const directory = projectWith({
+      "package.json": packageJson({ test: "vitest" }),
+      "playwright.config.ts": 'export default { use: { browserName: "chromium" } }\n',
+    })
+    const report = prepareProject(directory)
+    // The file is there, so the suite is reported: the base URL of a suite
+    // that names none has to come from the preview.
+    expect(report.e2e.file).toBe("playwright.config.ts")
+    expect(report.e2e.usesPreview).toBe(false)
+    expect(report.e2e.change).toContain("FLOW_DEV_URL")
+  })
 })
 
 describe("the upgrade of an old configuration", () => {

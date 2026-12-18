@@ -399,7 +399,9 @@ export function detectE2ePreviewUsage(dir: string): E2ePreviewUsage {
   const changes: string[] = []
   if (baseUrl !== undefined) {
     changes.push(`the base URL of the suite has to be \`process.env.FLOW_DEV_URL\` and not \`${baseUrl}\``)
-  } else if (baseUrlLine !== undefined && !baseUrlFromPreview) {
+  } else if (!baseUrlFromPreview) {
+    // A configuration file without a base URL names no base URL at all: the
+    // suite has to take one from the preview.
     changes.push("the base URL of the suite has to come from `process.env.FLOW_DEV_URL`")
   }
   if (startsOwnServer) {
