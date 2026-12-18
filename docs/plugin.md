@@ -127,17 +127,39 @@ One command installs the machine completely:
 curl -fsSL https://raw.githubusercontent.com/adev-app/opencode-flow-workflow/main/install.sh | bash
 ```
 
-When the script runs from a pipe, it has no package around it: it clones the
-repository into a temporary folder, runs the installation from there and
-removes the folder afterwards. The clone is shallow, and it uses the token of
-the machine from `~/.config/gh/hosts.yml`. The token never appears in a
-command line: git reads it through a helper that reads it from a file that
-only the machine can read. When the machine has no token and the repository
-cannot be cloned without one, the script asks for a token with a hidden
-input.
+When the script runs from a pipe, it has no package around it: it downloads the
+package into a temporary folder, runs the installation from there and removes
+the folder afterwards.
+
+The machine has git: the script clones the repository, and the clone is
+shallow. It uses the token of the machine from `~/.config/gh/hosts.yml`. The
+token never appears in a command line: git reads it through a helper that
+reads it from a file that only the machine can read. When the machine has no
+token and the repository cannot be cloned without one, the script asks for a
+token with a hidden input.
+
+The machine has no git: the script downloads the archive of the repository
+over HTTPS, with `curl` or `wget`, and unpacks it with `tar`. The installer of
+the package is one level deeper in the archive. The token of the machine, when
+there is one, goes into a file of netrc that curl reads, and it never appears
+in a command line.
+
+When the package cannot be fetched at all, the script stops with a plain
+message that names git and the command of the distribution:
+
+```text
+The package of the flow workflow could not be downloaded.
+This machine has no git, and the package could not be fetched.
+Install git with the package manager of your distribution, and run this command again:
+  apt install git
+```
 
 The repository is a constant of the script, and the environment variable
-`FLOW_REPOSITORY_URL` changes it.
+`FLOW_REPOSITORY_URL` changes it. The archive of the same repository comes
+with it, and the environment variable `FLOW_ARCHIVE_URL` changes that one.
+
+The setting of `safe.directory` for git comes at the end of the installation,
+after the wizard: the wizard may have installed git, and the setting needs it.
 
 The installation is idempotent: a second run keeps every file that is already
 there and only does the steps that are new.
@@ -520,19 +542,45 @@ Every missing thing gets a question of its own:
 
 ```text
 The wizard checks what the machine needs before it asks anything:
-  - Docker is missing. Without it the previews of the machine cannot be built. Install it with: curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh
+  - Docker is missing. Without it the previews of the machine cannot be built. The wizard can install it with: curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh.
 May Docker be installed with the official installation of Docker? [y/N]: y
 ```
 
-- A yes runs the installation of the vendor: the official installation of
-  Docker, the official script of Node (`https://nodejs.org/install.sh`), and
-  the official installer of OpenCode (`https://opencode.ai/install`). The
-  installer of OpenCode puts the binary into `~/.opencode/bin`, so it needs
-  no root user. The wizard never runs the package manager of the
-  distribution: the command of the distribution is printed for the human
-  instead.
+`git`, `openssl` and `curl` come with the package manager of the
+distribution, and each of them gets a question of its own, in that order:
+
+```text
+May git be installed? [y/N]: y
+May openssl be installed? [y/N]: y
+May curl be installed? [y/N]: y
+```
+
+- A yes for `git`, `openssl` or `curl` runs the command of the package
+  manager of the distribution, with the rights of the wizard. The wizard
+  never calls `sudo`, and the machine never waits for a password. The flags
+  of the family make the installation wait for no answer either.
+
+  | Distribution | The command of the wizard |
+  | --- | --- |
+  | Debian, Ubuntu | `apt-get update && apt-get install -y git` |
+  | Fedora, RHEL, CentOS, Rocky, AlmaLinux | `dnf install -y git` |
+  | Alpine | `apk add --no-cache git` |
+  | openSUSE | `zypper --non-interactive install git` |
+  | Arch | `pacman -S --noconfirm git` |
+
+  A machine whose distribution the wizard does not know has no package
+  manager to run: the report names the command of the human instead
+  (`sudo apt install git`).
+- A yes for Docker, for the runtime of TypeScript or for OpenCode runs the
+  installation of the vendor: the official installation of Docker, the
+  official script of Node (`https://nodejs.org/install.sh`), and the official
+  installer of OpenCode (`https://opencode.ai/install`). The installer of
+  OpenCode puts the binary into `~/.opencode/bin`, so it needs no root user.
+- The wizard reports the result of every installation: what was installed, or
+  what failed and why. A package manager that is not there at all is a
+  failure with its own reason.
 - A no leaves the machine as it is, and the report says what the wizard
-  cannot do without the thing.
+  cannot do without the thing, with the command of the human.
 - The root user cannot be installed: it gets a question all the same, and the
   wizard says what it cannot do without it, and how to have it.
 - The answers are remembered in `~/.local/state/opencode/flow/requirements.json`,
@@ -562,9 +610,9 @@ folder of a project. The command of the vendor installs them with
 machine look in the same place.
 
 The system libraries come with the command of the vendor: the wizard runs
-that command and never a package manager of the distribution itself. The
-command needs the root user. When the wizard does not have it, the report
-names the step and the command that installs it:
+that command for the level and never a package manager of the distribution
+itself. The command needs the root user. When the wizard does not have it, the
+report names the step and the command that installs it:
 
 ```text
 What could not be done:
@@ -1295,9 +1343,9 @@ other machines is local.
 | a distribution whose trust store the wizard writes | Debian and Ubuntu, Fedora, RHEL, CentOS, Rocky, AlmaLinux, Alpine, openSUSE and macOS |
 
 The wizard checks the requirements of the machine before it asks anything,
-and it asks whether it may install every missing thing. The installation of
-a tool is always the one of its vendor, and never the package manager of the
-distribution.
+and it asks whether it may install every missing thing. `git`, `openssl` and
+`curl` come with the package manager of the distribution, and every other tool
+comes with the installation of its vendor.
 
 The plugin has no runtime dependency. The published `@opencode-ai/plugin`
 package lags behind the runtime of the binary, so the plugin imports nothing

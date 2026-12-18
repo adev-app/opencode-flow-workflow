@@ -1,4 +1,15 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -10,7 +21,8 @@ import { runCommand } from "../runner.ts"
  * The commands are stubbed: the tests never touch the network and never
  * change the machine they run on. The git of the tests is a stub that
  * records what it was asked and that clones a folder with a small installer
- * in it.
+ * in it. The curl of the tests is a stub that answers with an archive of the
+ * package, for the machine that has no git.
  */
 
 /** The machines of the tests. They go away with the tests. */
@@ -57,11 +69,66 @@ const NPX_STUB = `#!/bin/sh
 exit 0
 `
 
+/**
+ * The stub of curl: it answers with the archive of the package.
+ *
+ * The machine that cannot fetch the archive answers with an error, and the
+ * installer has to stop with a plain message.
+ */
+const CURL_STUB = `#!/bin/sh
+# The stub of curl for the tests of the installer.
+if [ -n "\${FLOW_INSTALL_ARCHIVE_FAILS:-}" ]; then
+  echo "curl: (7) Failed to connect to the machine" >&2
+  exit 7
+fi
+target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) target="$2"; shift 2 ;;
+    -*) shift ;;
+    *) shift ;;
+  esac
+done
+cp "$FLOW_INSTALL_ARCHIVE" "$target"
+`
+
+/**
+ * The stub of bun: the wizard of the test is not the real one.
+ *
+ * The stub installs git, the way the wizard does when the human says yes,
+ * and it records that it ran before the setting of git.
+ */
+const BUN_STUB = `#!/bin/sh
+# The stub of bun for the tests of the installer.
+printf 'wizard %s\\n' "$*" >> "$FLOW_INSTALL_LOG"
+if [ -n "\${FLOW_INSTALL_GIT_TEMPLATE:-}" ]; then
+  cp "$FLOW_INSTALL_GIT_TEMPLATE" "$FLOW_INSTALL_GIT_STUB"
+  chmod 755 "$FLOW_INSTALL_GIT_STUB"
+fi
+exit 0
+`
+
+/** The folders of the system where the tools of the machine live. */
+const SYSTEM_FOLDERS = [
+  "/usr/local/sbin",
+  "/usr/local/bin",
+  "/usr/sbin",
+  "/usr/bin",
+  "/sbin",
+  "/bin",
+]
+
 type Machine = {
   /** The folder of the machine. */
   dir: string
   /** True when the clone of the stub of git always fails. */
   gitFails: boolean
+  /** True when the machine has no git at all. */
+  withoutGit: boolean
+  /** True when the archive of the package cannot be fetched. */
+  archiveFails: boolean
+  /** True when the machine has the stub of bun. */
+  bun: boolean
   /** The folder of the stubs. */
   bin: string
   /** The file of the GitHub CLI. */
@@ -75,14 +142,28 @@ type Machine = {
 }
 
 /** A machine with the stubs of the commands. */
-function machineWith(options: { token?: string; gitFails?: boolean } = {}): Machine {
+function machineWith(
+  options: { token?: string; gitFails?: boolean; withoutGit?: boolean; archiveFails?: boolean; bun?: boolean } = {},
+): Machine {
   const dir = mkdtempSync(join(tmpdir(), "flow-machine-"))
   machines.push(dir)
   const bin = join(dir, "bin")
   mkdirSync(bin, { recursive: true })
-  const git = join(bin, "git")
-  writeFileSync(git, GIT_STUB)
-  chmodSync(git, 0o755)
+  if (!options.withoutGit) {
+    const git = join(bin, "git")
+    writeFileSync(git, GIT_STUB)
+    chmodSync(git, 0o755)
+  }
+  if (options.withoutGit) {
+    const curl = join(bin, "curl")
+    writeFileSync(curl, CURL_STUB)
+    chmodSync(curl, 0o755)
+  }
+  if (options.bun) {
+    const bun = join(bin, "bun")
+    writeFileSync(bun, BUN_STUB)
+    chmodSync(bun, 0o755)
+  }
   const npx = join(bin, "npx")
   writeFileSync(npx, NPX_STUB)
   chmodSync(npx, 0o755)
@@ -97,12 +178,74 @@ function machineWith(options: { token?: string; gitFails?: boolean } = {}): Mach
   return {
     dir,
     gitFails: options.gitFails === true,
+    withoutGit: options.withoutGit === true,
+    archiveFails: options.archiveFails === true,
+    bun: options.bun === true,
     bin,
     hostsPath,
     log: join(dir, "git.log"),
     tokenLog: join(dir, "token.log"),
     marker: join(dir, "marker.log"),
   }
+}
+
+/**
+ * The tools of the machine, without git.
+ *
+ * The machine of the test has no git: the installer must not find it. The
+ * folder holds every tool of the machine, except git.
+ */
+function toolsWithoutGit(machine: Machine): string {
+  const folder = join(machine.dir, "tools")
+  mkdirSync(folder, { recursive: true })
+  for (const directory of SYSTEM_FOLDERS) {
+    if (!existsSync(directory)) continue
+    for (const entry of readdirSync(directory)) {
+      if (entry === "git" || entry.startsWith("git-")) continue
+      const link = join(folder, entry)
+      if (existsSync(link)) continue
+      try {
+        symlinkSync(join(directory, entry), link)
+      } catch {
+        // The tool of the machine is not there for this test.
+      }
+    }
+  }
+  return folder
+}
+
+/**
+ * The package as an archive.
+ *
+ * The archive of GitHub holds the package in a folder of its own: the
+ * installer of the test is one level deeper.
+ */
+async function archiveOf(machine: Machine): Promise<string> {
+  const root = join(machine.dir, "package")
+  const folder = join(root, "opencode-flow-workflow-main")
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(
+    join(folder, "install.sh"),
+    `#!/usr/bin/env bash
+# The installer of the test: it records that it ran.
+printf 'installer %s\\n' "$*" >> "$FLOW_INSTALL_MARKER"
+`,
+  )
+  chmodSync(join(folder, "install.sh"), 0o755)
+  const archive = join(machine.dir, "package.tar.gz")
+  // The tar of the machine may not know the gzip: the plain tar is the
+  // second try, and the installer reads both.
+  const created = await runCommand({
+    command:
+      `tar -czf ${JSON.stringify(archive)} -C ${JSON.stringify(root)} opencode-flow-workflow-main` +
+      ` || tar -cf ${JSON.stringify(archive)} -C ${JSON.stringify(root)} opencode-flow-workflow-main`,
+    cwd: machine.dir,
+    timeoutMs: 60_000,
+  })
+  if (!created.ok) {
+    throw new Error(`The archive of the test could not be created: ${created.output}`)
+  }
+  return archive
 }
 
 /** The environment of the installer, with the stubs. */
@@ -114,6 +257,7 @@ function environment(machine: Machine, extra: Record<string, string> = {}): Reco
     FLOW_INSTALL_TOKEN_LOG: machine.tokenLog,
     FLOW_INSTALL_MARKER: machine.marker,
     ...(machine.gitFails ? { FLOW_INSTALL_GIT_FAILS: "always" } : {}),
+    ...(machine.archiveFails ? { FLOW_INSTALL_ARCHIVE_FAILS: "always" } : {}),
     ...extra,
   }
 }
@@ -249,6 +393,58 @@ describe("the installation from a pipe", () => {
     expect(existsSync(machine.marker)).toBe(false)
   })
 
+  it("installs the package from an archive on a machine without git", async () => {
+    const machine = machineWith({ withoutGit: true })
+    const archive = await archiveOf(machine)
+    const script = scriptAlone(machine)
+
+    const result = await runCommand({
+      command: `printf '' | bash ${JSON.stringify(script)}`,
+      cwd: machine.dir,
+      env: environment(machine, {
+        FLOW_REPOSITORY_URL: REPOSITORY,
+        FLOW_ARCHIVE_URL: "https://github.com/adev-app/opencode-flow-workflow/archive/refs/heads/main.tar.gz",
+        FLOW_INSTALL_ARCHIVE: archive,
+        PATH: `${machine.bin}:${toolsWithoutGit(machine)}`,
+      }),
+      timeoutMs: 60_000,
+    })
+
+    expect(result.ok).toBe(true)
+    // The machine has no git: the package comes from an archive over HTTPS.
+    expect(result.output).toContain("The machine has no git")
+    expect(result.output).toContain("archive/refs/heads/main.tar.gz")
+    // The shell error of a missing git is not printed.
+    expect(result.output).not.toContain("git: command not found")
+    // The installation ran from the archive, and the wizard started.
+    expect(readFileSync(machine.marker, "utf8")).toContain("installer --wizard")
+  })
+
+  it("stops with a plain message when the package cannot be fetched at all", async () => {
+    const machine = machineWith({ withoutGit: true, archiveFails: true })
+    const script = scriptAlone(machine)
+
+    const result = await runCommand({
+      command: `printf '' | bash ${JSON.stringify(script)}`,
+      cwd: machine.dir,
+      env: environment(machine, {
+        FLOW_REPOSITORY_URL: REPOSITORY,
+        FLOW_ARCHIVE_URL: "https://github.com/adev-app/opencode-flow-workflow/archive/refs/heads/main.tar.gz",
+        PATH: `${machine.bin}:${toolsWithoutGit(machine)}`,
+      }),
+      timeoutMs: 60_000,
+    })
+
+    expect(result.ok).toBe(false)
+    // The message names git and the command of the distribution.
+    expect(result.output).toContain("git")
+    expect(result.output).toMatch(/(apt install|dnf install|apk add|zypper install|pacman -S) git/)
+    // And no shell error is printed.
+    expect(result.output).not.toContain("command not found")
+    // The installation did not run.
+    expect(existsSync(machine.marker)).toBe(false)
+  })
+
   it("does not set the machine up when the human says no", async () => {
     const machine = machineWith()
     const script = scriptAlone(machine)
@@ -293,5 +489,35 @@ describe("the installation of the package", () => {
     // The second run keeps every file that is already there.
     expect(second.output).toContain("kept")
     expect(treeOf(config)).toEqual(before)
+  })
+
+  it("sets safe.directory after the wizard, also when the wizard installed git", async () => {
+    const machine = machineWith({ withoutGit: true, bun: true })
+    const config = join(machine.dir, "config")
+    // The stub of bun installs git, the way the wizard does when the human
+    // says yes.
+    const template = join(machine.dir, "git-template")
+    writeFileSync(template, GIT_STUB)
+    chmodSync(template, 0o755)
+
+    const result = await runCommand({
+      command: `bash install.sh --wizard`,
+      cwd: process.cwd(),
+      env: environment(machine, {
+        OPENCODE_CONFIG_DIR: config,
+        FLOW_INSTALL_GIT_TEMPLATE: template,
+        FLOW_INSTALL_GIT_STUB: join(machine.bin, "git"),
+        PATH: `${machine.bin}:${toolsWithoutGit(machine)}`,
+      }),
+      timeoutMs: 120_000,
+    })
+
+    expect(result.ok).toBe(true)
+    const log = readFileSync(machine.log, "utf8")
+    const wizard = log.indexOf("wizard ")
+    const setting = log.indexOf("git config --system --replace-all safe.directory")
+    // The wizard ran, and the setting of git came after it.
+    expect(wizard).toBeGreaterThanOrEqual(0)
+    expect(setting).toBeGreaterThan(wizard)
   })
 })

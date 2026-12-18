@@ -1,7 +1,12 @@
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { asRecord, readJsonFile } from "./config.ts"
-import { detectDistribution, packageInstallCommand, type Distribution } from "./distribution.ts"
+import {
+  detectDistribution,
+  packageInstallCommand,
+  packageManagerInstallCommand,
+  type Distribution,
+} from "./distribution.ts"
 import { runShell, type CommandRunner } from "./runner.ts"
 
 /**
@@ -11,9 +16,9 @@ import { runShell, type CommandRunner } from "./runner.ts"
  * about a missing tool before the questions of the setup. A missing tool is a
  * question and not an error: the machine keeps working with what it has.
  *
- * The wizard installs a tool with the installation of its vendor, and never
- * with the package manager of the distribution. The command of the
- * distribution is printed for the human instead.
+ * The wizard installs git, openssl and curl with the package manager of the
+ * distribution, after the human has said yes. Docker, Node and OpenCode keep
+ * the installation of their vendor.
  */
 
 /** The things that the machine needs. */
@@ -99,11 +104,32 @@ export const NODE_TYPESCRIPT_VERSION = `${NODE_TYPESCRIPT_MAJOR}.${NODE_TYPESCRI
 /**
  * How the wizard may get a missing thing.
  *
- * `vendor` means the installation of the vendor of the thing, `manual` means
- * that only the package manager of the distribution has it, and `none` means
- * that the thing cannot be installed at all.
+ * `vendor` means the installation of the vendor of the thing, `distribution`
+ * means the package manager of the distribution, and `none` means that the
+ * thing cannot be installed at all.
  */
-export type RequirementInstall = "vendor" | "manual" | "none"
+export type RequirementInstall = "vendor" | "distribution" | "none"
+
+/**
+ * The tools that the wizard installs with the package manager of the
+ * distribution.
+ *
+ * They are the tools that every distribution has in its own packages, and
+ * that the wizard may ask for one by one.
+ */
+export type DistributionTool = "git" | "openssl" | "curl"
+
+/**
+ * The command that says the version of every tool of the distribution.
+ *
+ * The wizard reads it after the installation, to know that the machine finds
+ * the tool now.
+ */
+export const DISTRIBUTION_VERSION_COMMANDS: Record<DistributionTool, string> = {
+  git: REQUIREMENT_COMMANDS.git,
+  openssl: REQUIREMENT_COMMANDS.openssl,
+  curl: REQUIREMENT_COMMANDS.curl,
+}
 
 /** What the machine has, or does not have, of one requirement. */
 export type RequirementCheck = {
@@ -304,7 +330,7 @@ export async function checkRequirements(
   const checks: RequirementCheck[] = []
 
   const git = await versionOf(runner, REQUIREMENT_COMMANDS.git)
-  const gitCommand = packageInstallCommand(distribution, "git")
+  const gitCommand = packageManagerInstallCommand(distribution, "git")
   checks.push({
     key: "git",
     name: "git",
@@ -312,15 +338,15 @@ export async function checkRequirements(
     present: git.ok,
     detail: git.detail,
     question: "May git be installed?",
-    // The wizard never runs the package manager of the distribution: it
-    // prints the command for the human instead.
-    install: "manual",
-    installCommand: gitCommand,
-    manualSteps: [gitCommand],
+    // The wizard runs the package manager of the distribution, with the
+    // rights it has, after the human has said yes.
+    install: "distribution",
+    ...(gitCommand ? { installCommand: gitCommand } : {}),
+    manualSteps: [`Install it with: ${packageInstallCommand(distribution, "git")}`],
   })
 
   const openssl = await versionOf(runner, REQUIREMENT_COMMANDS.openssl)
-  const opensslCommand = packageInstallCommand(distribution, "openssl")
+  const opensslCommand = packageManagerInstallCommand(distribution, "openssl")
   checks.push({
     key: "openssl",
     name: "openssl",
@@ -328,13 +354,13 @@ export async function checkRequirements(
     present: openssl.ok,
     detail: openssl.detail,
     question: "May openssl be installed?",
-    install: "manual",
-    installCommand: opensslCommand,
-    manualSteps: [opensslCommand],
+    install: "distribution",
+    ...(opensslCommand ? { installCommand: opensslCommand } : {}),
+    manualSteps: [`Install it with: ${packageInstallCommand(distribution, "openssl")}`],
   })
 
   const curl = await versionOf(runner, REQUIREMENT_COMMANDS.curl)
-  const curlCommand = packageInstallCommand(distribution, "curl")
+  const curlCommand = packageManagerInstallCommand(distribution, "curl")
   checks.push({
     key: "curl",
     name: "curl",
@@ -342,9 +368,9 @@ export async function checkRequirements(
     present: curl.ok,
     detail: curl.detail,
     question: "May curl be installed?",
-    install: "manual",
-    installCommand: curlCommand,
-    manualSteps: [curlCommand],
+    install: "distribution",
+    ...(curlCommand ? { installCommand: curlCommand } : {}),
+    manualSteps: [`Install it with: ${packageInstallCommand(distribution, "curl")}`],
   })
 
   const docker = await versionOf(runner, REQUIREMENT_COMMANDS.docker)
@@ -419,8 +445,8 @@ export async function checkRequirements(
 /**
  * The requirement of the machine that is missing.
  *
- * The name is in plain language and the command that installs it is with it,
- * so that the human knows what to do.
+ * The name is in plain language, the command of the wizard is with it and the
+ * steps of the human are with it too, so that the human knows what to do.
  */
 export function describeRequirement(check: RequirementCheck): string {
   if (check.present && check.outdated === true) {
@@ -428,9 +454,42 @@ export function describeRequirement(check: RequirementCheck): string {
     return `${check.name} is older than the latest version: ${check.detail}. ${check.purpose}.${update}`
   }
   if (check.present) return `${check.name}: ${check.detail}`
-  const command = check.installCommand ? ` Install it with: ${check.installCommand}` : ""
-  const steps = check.installCommand ? "" : ` ${check.manualSteps.join(" ")}`
+  const command = check.installCommand ? ` The wizard can install it with: ${check.installCommand}.` : ""
+  const steps = check.manualSteps.length > 0 ? ` ${check.manualSteps.join(" ")}` : ""
   return `${check.name} is missing. ${check.purpose}.${command}${steps}`
+}
+
+/**
+ * Install a tool with the package manager of the distribution.
+ *
+ * The command runs with the rights of the wizard: it never calls sudo, and
+ * the machine never waits for a password. A machine that is not the root
+ * user cannot install a package of the system, and the report says so with
+ * the command of the human.
+ */
+export async function installDistributionTool(
+  tool: DistributionTool,
+  runner: CommandRunner = runShell,
+  options: { distribution?: Distribution } = {},
+): Promise<{ ok: boolean; detail: string }> {
+  const distribution = options.distribution ?? detectDistribution()
+  const command = packageManagerInstallCommand(distribution, tool)
+  if (!command) {
+    return {
+      ok: false,
+      detail: `The package manager of the distribution is not known, so ${tool} was not installed. Install it with: ${packageInstallCommand(distribution, tool)}`,
+    }
+  }
+  const result = await runner(command, { timeoutMs: 900_000 })
+  if (!result.ok) {
+    const reason = result.output.trim() || "the package manager did not answer"
+    return { ok: false, detail: `The installation of ${tool} failed: ${reason}` }
+  }
+  const version = await versionOf(runner, DISTRIBUTION_VERSION_COMMANDS[tool])
+  if (!version.ok) {
+    return { ok: false, detail: `${tool} was installed, but the machine does not find it yet.` }
+  }
+  return { ok: true, detail: `${tool} was installed (${version.detail}).` }
 }
 
 /**

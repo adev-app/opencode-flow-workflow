@@ -10,6 +10,7 @@ import {
   OPENCODE_LOCAL_VERSION_COMMAND,
   OPENCODE_VERSION_COMMAND,
 } from "../requirements.ts"
+import type { Distribution } from "../distribution.ts"
 import { runShell, type CommandRunner } from "../runner.ts"
 
 /**
@@ -119,6 +120,49 @@ function machineRunner(options: {
 }
 
 const withoutDockerOrNetwork = machineWithout()
+
+/** The distribution of the tests: the command of its package manager is known. */
+const DEBIAN: Distribution = { name: "Debian GNU/Linux", id: "debian", family: "debian" }
+
+/**
+ * A machine without git.
+ *
+ * The wizard asks for git, and the package manager of the distribution
+ * installs it. The commands that ran are recorded, so that the test can
+ * see that the wizard never runs a command of its own.
+ */
+function machineWithoutGit(commands: string[]): CommandRunner {
+  const base = machineRunner({ missing: ["git --version"] })
+  let installed = false
+  return async (command, options_) => {
+    if (command.includes("apt-get")) {
+      commands.push(command)
+      installed = true
+      return { ok: true, exitCode: 0, output: "", timedOut: false }
+    }
+    if (command === "git --version" && installed) {
+      return { ok: true, exitCode: 0, output: "git version 2.43.0", timedOut: false }
+    }
+    return base(command, options_)
+  }
+}
+
+/** A machine without git, whose package manager does not succeed. */
+function machineWithoutGitAndFailing(commands: string[]): CommandRunner {
+  const base = machineRunner({ missing: ["git --version"] })
+  return async (command, options_) => {
+    if (command.includes("apt-get")) {
+      commands.push(command)
+      return {
+        ok: false,
+        exitCode: 100,
+        output: "E: Could not open lock file /var/lib/dpkg/lock-frontend",
+        timedOut: false,
+      }
+    }
+    return base(command, options_)
+  }
+}
 
 /**
  * The answers of the wizard.
@@ -1504,6 +1548,190 @@ describe("the requirement of OpenCode", () => {
     expect(opencode?.detail).toContain("failed")
     expect(opencode?.detail).toContain("curl: (6) could not resolve opencode.ai")
     expect(report.failed.length).toBe(0)
+  })
+})
+
+describe("the tools of the distribution", () => {
+  /** The answers of the wizard, after the questions of the requirements. */
+  function answersOf(directory: string): string[] {
+    return [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+  }
+
+  it("asks for git before any other question and installs it when the human says yes", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    const commands: string[] = []
+    // The machine has no git and no Docker: the wizard asks for git first.
+    const input = inputFrom(answersOf(directory), { requirements: ["y", "n"] })
+    const { stream, text } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineWithoutGit(commands),
+      distribution: DEBIAN,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    // The question about git comes before every other question.
+    expect(text()).toContain("May git be installed?")
+    expect(text().indexOf("May git be installed?")).toBeLessThan(
+      text().indexOf("May Docker be installed"),
+    )
+    // The package manager of the distribution ran, and nothing else did.
+    expect(commands).toEqual(["apt-get update && apt-get install -y git"])
+    // The wizard never calls sudo: the package manager runs with the rights
+    // of the wizard.
+    expect(commands[0]).not.toContain("sudo")
+    // And the report says that git is installed.
+    const git = report.done.find((entry) => entry.action === "requirement git")
+    expect(git?.detail).toContain("installed")
+    expect(report.failed.length).toBe(0)
+  })
+
+  it("does not install the tool when the human says no", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    const commands: string[] = []
+    const input = inputFrom(answersOf(directory), { requirements: ["n", "n"] })
+    const { stream } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineWithoutGit(commands),
+      distribution: DEBIAN,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    // No package manager ran.
+    expect(commands.length).toBe(0)
+    const git = report.skipped.find((entry) => entry.action === "requirement git")
+    expect(git?.detail).toContain("was not installed")
+    // And the wizard says what the machine cannot do without it.
+    expect(git?.detail).toContain("the worktree, the commits and the merge of a flow do not work")
+    // The human has the command of the distribution in the report.
+    expect(git?.detail).toContain("sudo apt install git")
+  })
+
+  it("reports the failure of the package manager with the reason", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    const commands: string[] = []
+    const input = inputFrom(answersOf(directory), { requirements: ["y", "n"] })
+    const { stream } = sink()
+
+    const report = await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineWithoutGitAndFailing(commands),
+      distribution: DEBIAN,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(commands.length).toBe(1)
+    const git = report.warnings.find((entry) => entry.action === "requirement git")
+    expect(git?.detail).toContain("failed")
+    expect(git?.detail).toContain("Could not open lock file")
+    // And the human has the command of the distribution in the report.
+    expect(git?.detail).toContain("sudo apt install git")
+    expect(report.failed.length).toBe(0)
+  })
+
+  it("does not ask again about a tool that the human said no to", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    const commands: string[] = []
+    const first = inputFrom(answersOf(directory), { requirements: ["n", "n"] })
+    const firstSink = sink()
+    await runWizard({
+      input: first as unknown as NodeJS.ReadableStream,
+      output: firstSink.stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineWithoutGit(commands),
+      distribution: DEBIAN,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+    expect(firstSink.text()).toContain("May git be installed?")
+
+    // The second run remembers the answer: it does not ask again, and it does
+    // not install anything.
+    const secondAnswers = [
+      "",
+      "y",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const second = inputFrom(secondAnswers, { requirements: [], levels: [] })
+    const secondSink = sink()
+    const report = await runWizard({
+      input: second as unknown as NodeJS.ReadableStream,
+      output: secondSink.stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: machineWithoutGit(commands),
+      distribution: DEBIAN,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(secondSink.text()).not.toContain("May git be installed?")
+    expect(commands.length).toBe(0)
+    const git = report.skipped.find((entry) => entry.action === "requirement git")
+    expect(git?.detail).toContain("the human said no")
   })
 })
 

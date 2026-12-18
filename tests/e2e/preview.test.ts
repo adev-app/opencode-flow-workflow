@@ -75,6 +75,23 @@ describe("the preview of the worktree", () => {
     expect(answer.body).toContain("git clone --depth 1")
   })
 
+  it("serves the installer that works on a machine without git", async () => {
+    const answer = await askPreview("/install.sh")
+    expect(answer.status).toBe(200)
+    // The package comes from an archive over HTTPS when the machine has no
+    // git.
+    expect(answer.body).toContain("archive/refs/heads/main.tar.gz")
+    // And the installer asks for git before it runs a git command.
+    expect(answer.body).toContain("command -v git")
+    // The machine without git gets a plain message and the command of the
+    // distribution.
+    expect(answer.body).toContain("apt install")
+    expect(answer.body).toContain("dnf install")
+    expect(answer.body).toContain("apk add")
+    expect(answer.body).toContain("zypper install")
+    expect(answer.body).toContain("pacman -S")
+  })
+
   it("names the levels of the installation of the machine", async () => {
     const answer = await askPreview("/installation")
     expect(answer.status).toBe(200)

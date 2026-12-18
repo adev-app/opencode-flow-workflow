@@ -19,11 +19,13 @@ import {
   rememberLevelAnswer,
   type LevelKey,
 } from "./levels.ts"
+import { detectDistribution, type Distribution } from "./distribution.ts"
 import { startDetachedMachineProxy } from "./proxy.ts"
 import {
   REQUIREMENT_ACTIONS,
   checkRequirements,
   describeRequirement,
+  installDistributionTool,
   installNodeOfficial,
   installOpencodeOfficial,
   machineUserId,
@@ -146,6 +148,14 @@ export type WizardOptions = {
   /** The file of the GitHub CLI. The tests give them one of their own. */
   hostsPath?: string
   runner?: CommandRunner
+  /**
+   * The distribution of the machine.
+   *
+   * The wizard finds it in the file of the system. The tests give one of
+   * their own, so that the questions do not depend on the machine that runs
+   * them.
+   */
+  distribution?: Distribution
   /** The function that asks the DNS server. The tests replace it. */
   resolveDns?: (server: string, name: string) => Promise<string[]>
   /**
@@ -371,17 +381,22 @@ type RequirementOutcome = {
 }
 
 /**
- * Install a requirement of the machine with the installation of its vendor.
+ * Install a requirement of the machine.
  *
- * The wizard never runs the package manager of the distribution: Docker comes
- * with the official installation of Docker, Node with the official script of
- * Node, and OpenCode with the official installer of OpenCode.
+ * git, openssl and curl come with the package manager of the distribution,
+ * and the wizard runs it with the rights it has. Docker comes with the
+ * official installation of Docker, Node with the official script of Node,
+ * and OpenCode with the official installer of OpenCode.
  */
 async function installRequirement(
   check: RequirementCheck,
   runner: CommandRunner,
   uid: number,
+  distribution: Distribution | undefined,
 ): Promise<{ ok: boolean; detail: string }> {
+  if (check.key === "git" || check.key === "openssl" || check.key === "curl") {
+    return installDistributionTool(check.key, runner, { distribution })
+  }
   if (check.key === "docker") return installDockerOfficial(runner, { uid })
   if (check.key === "typescript") return installNodeOfficial(runner, { uid })
   // The installer of OpenCode puts the binary into the home folder, so it
@@ -406,9 +421,17 @@ async function installRequirement(
 async function askRequirements(
   reader: Reader,
   output: NodeJS.WritableStream,
-  options: { runner: CommandRunner; stateDir: string; uid: number },
+  options: {
+    runner: CommandRunner
+    stateDir: string
+    uid: number
+    distribution: Distribution | undefined
+  },
 ): Promise<RequirementOutcome[]> {
-  const checks = await checkRequirements(options.runner, { uid: options.uid })
+  const checks = await checkRequirements(options.runner, {
+    uid: options.uid,
+    distribution: options.distribution,
+  })
   const toAsk = checks.filter((check) => !check.present || check.outdated === true)
   const outcomes: RequirementOutcome[] = []
   if (toAsk.length > 0) {
@@ -432,9 +455,12 @@ async function askRequirements(
       }
       if (answer === "no") {
         // The human says no: the machine stays as it is, and the wizard says
-        // what it cannot do without the thing. A thing that cannot be
-        // installed at all keeps its steps: the human may want it later.
-        const steps = check.install === "none" ? ` ${check.manualSteps.join(" ")}` : ""
+        // what it cannot do without the thing. A thing of the distribution
+        // keeps its steps: the human may want it later.
+        const steps =
+          check.install === "none" || check.install === "distribution"
+            ? ` ${check.manualSteps.join(" ")}`
+            : ""
         const verb = check.outdated === true ? "updated" : "installed"
         outcomes.push({
           key: check.key,
@@ -453,23 +479,21 @@ async function askRequirements(
         })
         continue
       }
-      if (check.install === "manual") {
-        // The wizard never runs the package manager of the distribution: it
-        // gives the command to the human.
-        outcomes.push({
-          key: check.key,
-          status: "skipped",
-          detail: `The wizard does not run the package manager of the distribution. Install ${check.name} with: ${check.installCommand ?? check.manualSteps.join(" ")}`,
-        })
-        continue
-      }
-      const install = await installRequirement(check, options.runner, options.uid)
+      const install = await installRequirement(
+        check,
+        options.runner,
+        options.uid,
+        options.distribution,
+      )
+      // A tool of the distribution that could not be installed keeps the
+      // command of the human: the wizard may run without the root user.
+      const steps = check.install === "distribution" ? ` ${check.manualSteps.join(" ")}` : ""
       outcomes.push({
         key: check.key,
         status: install.ok ? "installed" : "failed",
         detail: install.ok
           ? install.detail
-          : `${install.detail} ${check.purpose}.`,
+          : `${install.detail} ${check.purpose}.${steps}`,
       })
     }
   }
@@ -563,7 +587,13 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     // The requirements of the machine come before the first question: the
     // human hears about a missing tool before the questions of the setup.
     const uid = await machineUserId(runner)
-    const requirements = await askRequirements(reader, output, { runner, stateDir, uid })
+    const distribution = options.distribution ?? detectDistribution()
+    const requirements = await askRequirements(reader, output, {
+      runner,
+      stateDir,
+      uid,
+      distribution,
+    })
 
     // The levels of the installation. Every level gets a question of its own,
     // and the answer of the human is remembered.

@@ -11,6 +11,7 @@ import {
   checkRequirements,
   compareVersions,
   describeRequirement,
+  installDistributionTool,
   installNodeOfficial,
   installOpencodeOfficial,
   latestOpencodeVersion,
@@ -19,6 +20,7 @@ import {
   readRequirementAnswers,
   rememberRequirementAnswer,
 } from "../requirements.ts"
+import { packageManagerInstallCommand, type Distribution, type DistributionFamily } from "../distribution.ts"
 import type { CommandRunner } from "../runner.ts"
 
 /**
@@ -62,6 +64,130 @@ const everything = {
 function temporaryDirectory(): string {
   return mkdtempSync(join(tmpdir(), "flow-requirements-"))
 }
+
+/** The distribution of the tests. The command of its package manager is known. */
+const DEBIAN: Distribution = { name: "Debian GNU/Linux", id: "debian", family: "debian" }
+
+describe("the tools of the distribution", () => {
+  it("knows the command of every family of the distribution", () => {
+    const families: { family: DistributionFamily; command: string }[] = [
+      { family: "debian", command: "apt-get update && apt-get install -y git" },
+      { family: "rhel", command: "dnf install -y git" },
+      { family: "alpine", command: "apk add --no-cache git" },
+      { family: "suse", command: "zypper --non-interactive install git" },
+      { family: "arch", command: "pacman -S --noconfirm git" },
+    ]
+    for (const entry of families) {
+      const distribution: Distribution = {
+        name: entry.family,
+        id: entry.family,
+        family: entry.family,
+      }
+      expect(packageManagerInstallCommand(distribution, "git")).toBe(entry.command)
+    }
+    // A distribution whose package manager the wizard does not know has no
+    // command.
+    expect(
+      packageManagerInstallCommand({ name: "Other", id: "other", family: "other" }, "git"),
+    ).toBeUndefined()
+    expect(packageManagerInstallCommand(undefined, "git")).toBeUndefined()
+  })
+
+  it("asks for every missing tool of the distribution with a question of its own", async () => {
+    const tools: Record<string, string> = { ...everything }
+    delete tools["git --version"]
+    delete tools["openssl version"]
+    delete tools["curl --version"]
+    const checks = await checkRequirements(machineWith(tools), { uid: 0, distribution: DEBIAN })
+
+    const missing = checks.filter((check) => !check.present)
+    expect(missing.map((check) => check.key)).toEqual(["git", "openssl", "curl"])
+    expect(missing.map((check) => check.question)).toEqual([
+      "May git be installed?",
+      "May openssl be installed?",
+      "May curl be installed?",
+    ])
+    for (const check of missing) {
+      // Every one of them comes with the package manager of the distribution.
+      expect(check.install).toBe("distribution")
+      expect(check.installCommand).toContain("apt-get install -y")
+      // The wizard never calls sudo: the package manager runs with the rights
+      // of the wizard.
+      expect(check.installCommand).not.toContain("sudo")
+      // And the human has the command of the distribution in the report.
+      expect(check.manualSteps.join(" ")).toContain("sudo apt install")
+    }
+  })
+
+  it("runs the command of the package manager of the distribution", async () => {
+    const commands: string[] = []
+    const runner: CommandRunner = async (command) => {
+      commands.push(command)
+      if (command === "git --version") {
+        return { ok: true, exitCode: 0, output: "git version 2.43.0", timedOut: false }
+      }
+      return { ok: true, exitCode: 0, output: "", timedOut: false }
+    }
+
+    const install = await installDistributionTool("git", runner, { distribution: DEBIAN })
+    expect(install.ok).toBe(true)
+    expect(commands[0]).toBe("apt-get update && apt-get install -y git")
+    expect(commands[0]).not.toContain("sudo")
+    expect(install.detail).toContain("installed")
+    expect(install.detail).toContain("2.43.0")
+  })
+
+  it("says that the installation failed and shows the reason", async () => {
+    const runner: CommandRunner = async (command) => {
+      if (command.startsWith("apt-get")) {
+        return {
+          ok: false,
+          exitCode: 100,
+          output: "E: Could not open lock file /var/lib/dpkg/lock-frontend",
+          timedOut: false,
+        }
+      }
+      return machineWith(everything)(command)
+    }
+
+    const install = await installDistributionTool("git", runner, { distribution: DEBIAN })
+    expect(install.ok).toBe(false)
+    expect(install.detail).toContain("failed")
+    expect(install.detail).toContain("Could not open lock file")
+  })
+
+  it("says that the package manager is not there at all", async () => {
+    const runner: CommandRunner = async (command) => ({
+      ok: false,
+      exitCode: 127,
+      output: `${command}: command not found`,
+      timedOut: false,
+    })
+
+    const install = await installDistributionTool("curl", runner, { distribution: DEBIAN })
+    expect(install.ok).toBe(false)
+    expect(install.detail).toContain("failed")
+    expect(install.detail).toContain("command not found")
+  })
+
+  it("does not run a package manager that the wizard does not know", async () => {
+    const commands: string[] = []
+    const runner: CommandRunner = async (command) => {
+      commands.push(command)
+      return { ok: true, exitCode: 0, output: "", timedOut: false }
+    }
+
+    const install = await installDistributionTool(
+      "git",
+      runner,
+      { distribution: { name: "Other", id: "other", family: "other" } },
+    )
+    expect(install.ok).toBe(false)
+    expect(install.detail).toContain("not known")
+    // No command of the distribution ran.
+    expect(commands.length).toBe(0)
+  })
+})
 
 describe("the requirements of the machine", () => {
   it("finds every tool of a machine that has them all", async () => {
