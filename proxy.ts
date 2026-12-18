@@ -12,7 +12,7 @@ import { ensureCertificateAuthority } from "./ca.ts"
 import { findRoute, hostForRoute, loadRoutes, matchHost, routesPath } from "./routes.ts"
 import { CA_DIR, devDomainOf, missingSetupQuestions } from "./setup.ts"
 import type { CommandRunner } from "./runner.ts"
-import type { PreviewRoute, ProxyStatus } from "./types.ts"
+import type { PreviewRoute, ProxyStatus, SetupConfig } from "./types.ts"
 import { readWebServerCredentials, webUiRouteOf, type WebUiRoute } from "./webui.ts"
 
 /**
@@ -51,6 +51,14 @@ export type ProxyOptions = {
   leafKeyPath: string
   /** The seconds a preview may take before the proxy gives up. */
   upstreamTimeoutMs?: number
+  /**
+   * The milliseconds the proxy waits for the port of the machine before it
+   * takes the fallback port.
+   *
+   * A reload of the plugin is not a failure of the machine: the instance
+   * that runs before hands its ports over after a moment.
+   */
+  bindRetryMs?: number
   /**
    * The web UI of OpenCode, when the machine serves it.
    *
@@ -988,6 +996,22 @@ function trackUpgrades(
   })
 }
 
+/**
+ * Keep the sockets of the connections, so that the proxy can end them when it
+ * stops.
+ *
+ * A server waits for every open connection before it is closed, and the
+ * connections of a proxy are the keep-alive connections of the browsers. The
+ * close of the proxy ends them instead of waiting for them, so that the
+ * ports of the machine are free the moment the proxy stops.
+ */
+function trackConnections(server: ProxyServer, connections: Set<Duplex>): void {
+  server.on("connection", (socket) => {
+    connections.add(socket)
+    socket.on("close", () => connections.delete(socket))
+  })
+}
+
 function listenOn(server: ProxyServer, port: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const onError = (error: Error) => {
@@ -1010,45 +1034,87 @@ function boundPort(server: ProxyServer, fallback: number): number {
   return fallback
 }
 
-type ListenResult = { port?: number; fallback: boolean; error?: string }
+/** The milliseconds between two tries of the same port. */
+const BIND_RETRY_STEP_MS = 100
 
+/** The milliseconds a bind waits for the port of the machine by default. */
+export const BIND_RETRY_MS = 2_000
+
+type ListenResult = {
+  /** The server that listens. */
+  server?: ProxyServer
+  /** The port it listens on. */
+  port?: number
+  /** True when the proxy took the fallback port. */
+  fallback: boolean
+  /** True when the port was busy and the proxy took it over after waiting. */
+  takenOver: boolean
+  /** The reason the port could not be bound. */
+  error?: string
+}
+
+/**
+ * Bind the port of the machine, and take the fallback port when it stays busy.
+ *
+ * A reload of the plugin is not a failure of the machine: the instance of the
+ * plugin that runs before hands its ports over after a moment. The proxy
+ * waits for the port of the machine and takes it over, and it only takes the
+ * fallback port when the port stays busy.
+ *
+ * Every try uses a server of its own: a server that could not bind a port
+ * does not always bind another one.
+ */
 async function listenWithFallback(
-  server: ProxyServer,
+  create: () => ProxyServer,
   port: number,
   fallback: number | undefined,
   label: string,
+  options: { retryMs?: number } = {},
 ): Promise<ListenResult> {
-  try {
-    await listenOn(server, port)
-    return { port: boundPort(server, port), fallback: false }
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
-    if (fallback !== undefined && fallback !== port) {
-      try {
-        await listenOn(server, fallback)
-        return { port: boundPort(server, fallback), fallback: true }
-      } catch (secondError) {
-        const secondReason = secondError instanceof Error ? secondError.message : String(secondError)
-        return {
-          fallback: true,
-          error: `The ${label} port ${port} could not be bound (${reason}) and the fallback port ${fallback} could not be bound either (${secondReason}).`,
-        }
+  const deadline = Date.now() + (options.retryMs ?? BIND_RETRY_MS)
+  let reason = ""
+  let tries = 0
+  while (true) {
+    tries += 1
+    const server = create()
+    try {
+      await listenOn(server, port)
+      return { server, port: boundPort(server, port), fallback: false, takenOver: tries > 1 }
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error)
+      if (Date.now() >= deadline) break
+      await new Promise((resolve) => setTimeout(resolve, BIND_RETRY_STEP_MS))
+    }
+  }
+  if (fallback !== undefined && fallback !== port) {
+    const server = create()
+    try {
+      await listenOn(server, fallback)
+      return { server, port: boundPort(server, fallback), fallback: true, takenOver: false }
+    } catch (secondError) {
+      const secondReason = secondError instanceof Error ? secondError.message : String(secondError)
+      return {
+        fallback: true,
+        takenOver: false,
+        error: `The ${label} port ${port} could not be bound (${reason}) and the fallback port ${fallback} could not be bound either (${secondReason}).`,
       }
     }
-    return { fallback: false, error: `The ${label} port ${port} could not be bound: ${reason}` }
   }
+  return { fallback: false, takenOver: false, error: `The ${label} port ${port} could not be bound: ${reason}` }
 }
 
 /**
  * Start the proxy.
  *
- * When a privileged port cannot be bound, the proxy takes the fallback port
- * and says so, instead of staying silent.
+ * When a privileged port cannot be bound, the proxy waits for it and takes it
+ * over. It only takes the fallback port when the port of the machine stays
+ * busy, and it says so, instead of staying silent.
  */
 export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
   const status: ProxyStatus = { running: false, fallback: false, errors: [], notes: [] }
   const servers: ProxyServer[] = []
   const upgrades = new Set<Duplex>()
+  const connections = new Set<Duplex>()
 
   // The web UI of OpenCode is a route of the proxy. The status names it with
   // its host and the address and the port of the web server of the machine.
@@ -1064,10 +1130,20 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
     )
   }
 
-  const httpServer = createHttpServer(createRequestHandler(options, "http"))
-  trackUpgrades(httpServer, createUpgradeHandler(options, "http"), upgrades)
-  servers.push(httpServer)
-  const httpResult = await listenWithFallback(httpServer, options.httpPort, options.fallbackHttpPort, "HTTP")
+  const httpServer = () => {
+    const server = createHttpServer(createRequestHandler(options, "http"))
+    trackUpgrades(server, createUpgradeHandler(options, "http"), upgrades)
+    trackConnections(server, connections)
+    return server
+  }
+  const httpResult = await listenWithFallback(
+    httpServer,
+    options.httpPort,
+    options.fallbackHttpPort,
+    "HTTP",
+    { retryMs: options.bindRetryMs },
+  )
+  if (httpResult.server) servers.push(httpResult.server)
   if (httpResult.error) {
     status.errors.push(httpResult.error)
   } else {
@@ -1076,6 +1152,10 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
       status.fallback = true
       status.notes.push(
         `The HTTP port ${options.httpPort} could not be bound, the proxy listens on ${httpResult.port} instead.`,
+      )
+    } else if (httpResult.takenOver) {
+      status.notes.push(
+        `The HTTP port ${options.httpPort} was busy, the proxy waited for it and took it over.`,
       )
     }
   }
@@ -1090,21 +1170,26 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
       `The HTTPS proxy could not be started, because the certificate of the machine is missing: ${error instanceof Error ? error.message : String(error)}`,
     )
     status.running = status.httpPort !== undefined
-    return { status, close: () => closeServers(servers, upgrades) }
+    return { status, close: () => closeServers(servers, upgrades, connections) }
   }
 
-  const httpsServer = createHttpsServer(
-    { cert: certificate, key },
-    createRequestHandler(options, "https"),
-  )
-  trackUpgrades(httpsServer, createUpgradeHandler(options, "https"), upgrades)
-  servers.push(httpsServer)
+  const httpsServer = () => {
+    const server = createHttpsServer(
+      { cert: certificate, key },
+      createRequestHandler(options, "https"),
+    )
+    trackUpgrades(server, createUpgradeHandler(options, "https"), upgrades)
+    trackConnections(server, connections)
+    return server
+  }
   const httpsResult = await listenWithFallback(
     httpsServer,
     options.httpsPort,
     options.fallbackHttpsPort,
     "HTTPS",
+    { retryMs: options.bindRetryMs },
   )
+  if (httpsResult.server) servers.push(httpsResult.server)
   if (httpsResult.error) {
     status.errors.push(httpsResult.error)
   } else {
@@ -1114,31 +1199,70 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
       status.notes.push(
         `The HTTPS port ${options.httpsPort} could not be bound, the proxy listens on ${httpsResult.port} instead.`,
       )
+    } else if (httpsResult.takenOver) {
+      status.notes.push(
+        `The HTTPS port ${options.httpsPort} was busy, the proxy waited for it and took it over.`,
+      )
     }
   }
 
   status.running = status.httpPort !== undefined || status.httpsPort !== undefined
-  return { status, close: () => closeServers(servers, upgrades) }
+  return { status, close: () => closeServers(servers, upgrades, connections) }
 }
 
-async function closeServers(servers: ProxyServer[], sockets: Set<Duplex>): Promise<void> {
+/** The milliseconds a close waits for a server before it gives up. */
+const CLOSE_TIMEOUT_MS = 2_000
+
+/**
+ * Close one server of the proxy.
+ *
+ * The server stops listening at once: the listening socket is free the moment
+ * the close is called. The callback of the close only comes when every open
+ * connection is ended, and the connections are ended before it.
+ */
+function closeServer(server: ProxyServer): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (!server.listening) {
+      resolve()
+      return
+    }
+    if (typeof server.closeAllConnections === "function") server.closeAllConnections()
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    const timer = setTimeout(finish, CLOSE_TIMEOUT_MS)
+    timer.unref?.()
+    server.close(() => {
+      clearTimeout(timer)
+      finish()
+    })
+  })
+}
+
+/**
+ * Close the servers of the proxy.
+ *
+ * The open connections are ended, not waited for: a server waits for every
+ * open connection before it is closed, and the connections of a proxy are the
+ * keep-alive connections of the browsers. The ports of the machine have to be
+ * free the moment the proxy stops, so that the next instance of the plugin
+ * can take them.
+ */
+async function closeServers(
+  servers: ProxyServer[],
+  upgrades: Set<Duplex>,
+  connections: Set<Duplex>,
+): Promise<void> {
   // A WebSocket that is still open would keep the server waiting for it
   // forever, so the sockets of the upgrades go first.
-  for (const socket of sockets) socket.destroy()
-  sockets.clear()
-  await Promise.all(
-    servers.map(
-      (server) =>
-        new Promise<void>((resolve) => {
-          if (!server.listening) {
-            resolve()
-            return
-          }
-          server.closeAllConnections()
-          server.close(() => resolve())
-        }),
-    ),
-  )
+  for (const socket of upgrades) socket.destroy()
+  upgrades.clear()
+  for (const socket of connections) socket.destroy()
+  connections.clear()
+  await Promise.all(servers.map((server) => closeServer(server)))
 }
 
 /** The password of the proxy: the setting of the machine, or the environment. */
@@ -1285,6 +1409,24 @@ export function writeProxyState(stateDir: string, state: ProxyState): void {
 }
 
 /**
+ * Write the state of the instance that serves the machine.
+ *
+ * The state of the machine names the proxy that holds the ports of the
+ * machine. An instance that had to take the fallback ports does not overwrite
+ * the state of the instance that serves: it says what it does, and the state
+ * of the machine stays the one of the proxy that answers.
+ *
+ * It says whether the state was written.
+ */
+export function recordProxyState(stateDir: string, state: ProxyState): boolean {
+  const existing = readProxyState(stateDir)
+  const servingIsLive = existing !== undefined && isProcessAlive(existing.pid)
+  if (state.fallback && servingIsLive) return false
+  writeProxyState(stateDir, state)
+  return true
+}
+
+/**
  * Forget the proxy of the machine.
  *
  * The token tells two runs apart: the file of a run that has been replaced
@@ -1348,18 +1490,144 @@ export type MachineProxy = {
 }
 
 /**
+ * The words of the proxy of the machine.
+ *
+ * Every page that the proxy answers with says that it is the proxy of the
+ * machine. A probe that reads one of them knows that the proxy answers, and
+ * not another server that holds the port.
+ */
+const PROXY_SIGNATURE = "The proxy of the machine"
+
+/** The host of a probe: no preview of the machine answers to it. */
+const PROBE_HOST = "probe.invalid"
+
+/**
+ * Does the proxy of the machine answer on that port?
+ *
+ * The probe asks for a host that no preview answers to, and it looks for the
+ * words of the proxy in the answer: the page of the unknown host or the page
+ * of the password. A port that nothing holds answers with an error, and a
+ * port that another server holds answers with the words of that server.
+ */
+export function proxyAnswers(port: number, options: { timeoutMs?: number } = {}): Promise<boolean> {
+  return new Promise((resolve) => {
+    const request = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/",
+        method: "GET",
+        headers: { host: PROBE_HOST },
+        timeout: options.timeoutMs ?? 2_000,
+      },
+      (response) => {
+        const chunks: Buffer[] = []
+        response.on("data", (chunk: Buffer) => chunks.push(chunk))
+        response.on("end", () => {
+          resolve(Buffer.concat(chunks).toString("utf8").includes(PROXY_SIGNATURE))
+        })
+      },
+    )
+    request.on("timeout", () => {
+      request.destroy()
+      resolve(false)
+    })
+    request.on("error", () => resolve(false))
+    request.end()
+  })
+}
+
+/**
+ * The ports that the proxy of the machine may hold, in the order they matter.
+ *
+ * The port of the machine comes first: it is the one the machine is
+ * configured with. The state and the proxy of this process come next, and the
+ * fallback port comes last: it is the port of a machine that could not take
+ * its own.
+ */
+function candidatePorts(
+  setup: SetupConfig,
+  state: ProxyState | undefined,
+  handle: ProxyHandle | undefined,
+): number[] {
+  const ports: number[] = []
+  const push = (port: number | undefined) => {
+    if (port === undefined || !Number.isInteger(port) || port <= 0) return
+    if (!ports.includes(port)) ports.push(port)
+  }
+  push(setup.httpPort ?? 80)
+  push(state?.httpPort)
+  push(handle?.status.httpPort)
+  push(setup.fallbackHttpPort ?? 8080)
+  return ports
+}
+
+/**
+ * The status of the proxy that answers on that port.
+ *
+ * The state of the machine names the instance that serves, and the notes of
+ * that instance are the notes of the machine. A port that is not the port of
+ * the machine is a fallback port, and the status says so.
+ */
+function servingStatus(
+  port: number,
+  context: {
+    setup: SetupConfig
+    state: ProxyState | undefined
+    stateIsLive: boolean
+    handle: ProxyHandle | undefined
+  },
+): ProxyStatus {
+  const { setup, state, stateIsLive, handle } = context
+  const stateMatches = stateIsLive && state?.httpPort === port
+  const handleMatches = handle?.status.httpPort === port
+  const fallback = port === (setup.fallbackHttpPort ?? 8080)
+  const httpsPort = stateMatches
+    ? state.httpsPort
+    : handleMatches
+      ? handle.status.httpsPort
+      : fallback
+        ? (setup.fallbackHttpsPort ?? 8443)
+        : (setup.httpsPort ?? 443)
+  const notes = stateMatches ? state.notes : handleMatches ? handle.status.notes : []
+  const errors = stateMatches ? state.errors : handleMatches ? handle.status.errors : []
+  const pid = stateMatches ? state.pid : handleMatches ? process.pid : undefined
+  return {
+    running: true,
+    httpPort: port,
+    ...(httpsPort !== undefined ? { httpsPort } : {}),
+    fallback,
+    errors: [...errors],
+    notes: [...notes],
+    ...(pid !== undefined ? { pid } : {}),
+  }
+}
+
+/**
  * The status of the proxy that really runs.
+ *
+ * The status never says that the proxy does not run while the proxy answers:
+ * the ports of the machine are asked, and the port that answers is the port
+ * that the status names.
  *
  * It is the proxy of this process when there is one, and the proxy of
  * another process when the machine started it on its own.
  */
-export function machineProxyStatus(options: { stateDir?: string } = {}): ProxyStatus | undefined {
+export async function machineProxyStatus(options: {
+  stateDir?: string
+  configPath?: string
+} = {}): Promise<ProxyStatus | undefined> {
   const stateDir = options.stateDir ?? FLOW_STATE_DIR
-  const current = registry()
-  if (current.handle) return { ...current.handle.status, pid: process.pid }
+  const setup = loadMachineSetup(options.configPath)
   const state = readProxyState(stateDir)
-  if (!state || !isProcessAlive(state.pid)) return undefined
-  return statusFromState(state)
+  const current = registry()
+  const handle = current.handle
+  const stateIsLive = state !== undefined && isProcessAlive(state.pid)
+  for (const port of candidatePorts(setup, state, handle)) {
+    if (!(await proxyAnswers(port))) continue
+    return servingStatus(port, { setup, state, stateIsLive, handle })
+  }
+  return undefined
 }
 
 /**
@@ -1392,8 +1660,10 @@ export async function ensureMachineProxy(options: {
   // The proxy of a previous copy of the plugin goes first. Its ports are
   // released before the new proxy takes them.
   const current = registry()
+  let closedToken: string | undefined
   if (current.handle) {
     await current.handle.close()
+    closedToken = current.token
     current.handle = undefined
     current.token = undefined
   }
@@ -1401,9 +1671,12 @@ export async function ensureMachineProxy(options: {
   const state = readProxyState(stateDir)
   if (state) {
     if (state.pid === process.pid) {
-      // The state of this process is left over from a copy of the plugin
-      // that is gone. It is not a proxy any more.
-      clearProxyState(stateDir, state.token)
+      // The state of the copy of the plugin that was just closed is left over:
+      // it is not a proxy any more. The state of another copy of the plugin
+      // that still runs stays: that copy serves the machine.
+      if (closedToken !== undefined && state.token === closedToken) {
+        clearProxyState(stateDir, state.token)
+      }
     } else if (isProcessAlive(state.pid)) {
       // Another process holds the ports of the proxy. It is adopted, so that
       // a second proxy never takes the same ports.
@@ -1429,7 +1702,10 @@ export async function ensureMachineProxy(options: {
 
   const token = randomUUID()
   const handle = started.handle
-  writeProxyState(stateDir, {
+  // The state of the machine names the proxy that holds the ports of the
+  // machine. An instance that had to take the fallback ports does not
+  // overwrite the state of the instance that serves.
+  recordProxyState(stateDir, {
     pid: process.pid,
     token,
     ...(handle.status.httpPort !== undefined ? { httpPort: handle.status.httpPort } : {}),

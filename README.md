@@ -554,9 +554,15 @@ the plugin. The plugin gives back a cleanup when it is unloaded, so that a
 reload never leaves a second proxy behind: the machine always has one
 proxy, and it holds the ports of the machine.
 
+The close of the proxy ends the open connections instead of waiting for them,
+so that the port of the machine is free the moment the proxy stops. A copy of
+the plugin that finds the port busy waits for it and takes it over: a reload
+of the plugin is not a failure of the machine.
+
 The tool `flow_preview` shows the routes and the state of the proxy that
 really runs, with the ports it really uses and the reason when a port could
-not be bound.
+not be bound. The status asks the ports of the machine which one answers, so
+it never says that the proxy does not run while the proxy answers.
 
 ```text
 flow_preview: action "register", project "my-app", kind "development", port 3001
@@ -603,6 +609,7 @@ flow/
 │   the reverse proxy of the previews and the registry of the routes
 ├── webui.ts          the web UI of OpenCode: the route and the credentials
 ├── preview.ts          the runtime of the previews: the image, the container
+├── preview-server.ts   the preview of the plugin: the tools and the lifecycle
 ├── templates/project/  the files a new project gets
 ├── global/             the agents, the skills, the instructions, the defaults
 ├── install.sh          the installer

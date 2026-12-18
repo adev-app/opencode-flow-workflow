@@ -29,6 +29,7 @@ requirements.ts the requirements of a fresh machine and the questions of them
 distribution.ts the distribution of the machine: its packages and its trust store
 hidden.ts     the hidden input of the secrets of the wizard
 proxy.ts      the reverse proxy of the previews
+preview-server.ts the preview of the plugin: the tools and the lifecycle
 routes.ts     the registry of the previews
 types.ts      the shared types
 tests/        the tests of the plugin
@@ -53,8 +54,15 @@ install.sh    the installer
 ```bash
 npm install           # install the dev dependencies
 npm test              # the unit tests (vitest)
+npm run test:e2e      # the end to end tests, against the preview of the worktree
+npm run test:integration
+npm run test:system
 npm run typecheck     # the type check (tsc --noEmit)
 ```
+
+The three categories that run against the preview read the URL of the preview
+from `FLOW_DEV_URL` and they trust the certificate of the machine. A test
+that starts a server of its own does not test the preview.
 
 The flow runs `npm test` first and then the checks from `.opencode/flow.json`
 (typecheck). All of them are blocking. A change that does not pass them is not
