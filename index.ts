@@ -693,7 +693,10 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         // The plugin does not have to be reloaded for it.
         if (missingSetupQuestions(setup).length === 0) {
           const proxy = await ensureMachineProxy()
-          lines.push(...proxyStatusText(proxy.status))
+          // The status of the machine names the proxy that really serves: the
+          // instance that just started may be a fallback while the instance
+          // that holds the ports of the machine still answers.
+          lines.push(...proxyStatusText((await machineProxyStatus()) ?? proxy.status))
           if (proxy.reason) lines.push(`The proxy of the machine did not start: ${proxy.reason}`)
         } else {
           lines.push("The proxy of the machine starts when the setup of the machine is complete.")
@@ -779,7 +782,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
         }
 
         const lines = [routesText(registry.routes)]
-        lines.push(...proxyStatusText(machineProxyStatus()))
+        lines.push(...proxyStatusText(await machineProxyStatus()))
         return { content: lines.join("\n") }
       },
     })
