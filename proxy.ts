@@ -1631,6 +1631,27 @@ export async function machineProxyStatus(options: {
 }
 
 /**
+ * The note that says that the proxy of the machine was already running.
+ *
+ * The proxy of the machine starts only once per process. A reload of the
+ * plugin finds the proxy that runs and starts nothing.
+ */
+export const PROXY_ALREADY_RUNNING =
+  "The proxy of the machine is already running: a second one was not started."
+
+/**
+ * The status of the proxy, with the note that says that it was already
+ * running.
+ *
+ * The note is added once: a reload of the plugin adds the proxy of the
+ * machine again and again, and the notes of the proxy do not grow with it.
+ */
+function alreadyRunning(status: ProxyStatus): ProxyStatus {
+  if (status.notes.includes(PROXY_ALREADY_RUNNING)) return status
+  return { ...status, notes: [...status.notes, PROXY_ALREADY_RUNNING] }
+}
+
+/**
  * The proxy of the machine, with one instance at a time.
  *
  * A reload of the plugin closes the proxy of the previous copy before it
@@ -1657,13 +1678,36 @@ export async function ensureMachineProxy(options: {
     }
   }
 
-  // The proxy of a previous copy of the plugin goes first. Its ports are
-  // released before the new proxy takes them.
   const current = registry()
-  let closedToken: string | undefined
-  if (current.handle) {
+
+  // 1. The proxy of this process. A reload of the plugin evaluates the
+  //    module again, but the process stays the same: the proxy that runs is
+  //    the proxy of the machine, and a second one is never started.
+  if (current.handle && current.stateDir === stateDir) {
+    const status = current.handle.status
+    const holdsTheMachinePorts =
+      status.httpPort === (setup.httpPort ?? 80) || status.httpsPort === (setup.httpsPort ?? 443)
+    if (holdsTheMachinePorts) {
+      // The copy of the plugin that runs now takes the proxy over. The token
+      // tells the copies apart, so that the cleanup of the old one does not
+      // close the proxy of the new one.
+      const token = randomUUID()
+      registry().token = token
+      const state = readProxyState(stateDir)
+      if (state && state.pid === process.pid) {
+        writeProxyState(stateDir, { ...state, token })
+      }
+      return {
+        status: alreadyRunning({ ...status, pid: process.pid }),
+        handle: current.handle,
+        token,
+        stateDir,
+        external: false,
+      }
+    }
+    // The proxy of this process holds the fallback ports only: the ports of
+    // the machine belong to another proxy. This one goes away.
     await current.handle.close()
-    closedToken = current.token
     current.handle = undefined
     current.token = undefined
   }
@@ -1671,18 +1715,36 @@ export async function ensureMachineProxy(options: {
   const state = readProxyState(stateDir)
   if (state) {
     if (state.pid === process.pid) {
-      // The state of the copy of the plugin that was just closed is left over:
-      // it is not a proxy any more. The state of another copy of the plugin
-      // that still runs stays: that copy serves the machine.
-      if (closedToken !== undefined && state.token === closedToken) {
-        clearProxyState(stateDir, state.token)
-      }
+      // The state of the copy of the plugin that is gone is left over: it is
+      // not a proxy any more. The state of another copy of the plugin that
+      // still runs stays: that copy serves the machine.
+      clearProxyState(stateDir, state.token)
     } else if (isProcessAlive(state.pid)) {
       // Another process holds the ports of the proxy. It is adopted, so that
       // a second proxy never takes the same ports.
-      return { status: statusFromState(state), stateDir, external: true }
+      return {
+        status: alreadyRunning(statusFromState(state)),
+        stateDir,
+        external: true,
+      }
     } else {
       clearProxyState(stateDir, state.token)
+    }
+  }
+
+  // The proxy of the machine answers on the ports of the machine, even when
+  // no state names it: the proxy of another process, or one that was started
+  // before the state was written. It is adopted, and a second one is never
+  // started.
+  const running = await machineProxyStatus({
+    stateDir,
+    ...(options.configPath ? { configPath: options.configPath } : {}),
+  })
+  if (running?.running) {
+    return {
+      status: alreadyRunning(running),
+      stateDir,
+      external: true,
     }
   }
 
@@ -1732,6 +1794,9 @@ export async function ensureMachineProxy(options: {
  *
  * The proxy of another process is left alone: it belongs to the machine, and
  * the plugin did not start it.
+ *
+ * The proxy of this process is only closed by the copy of the plugin that
+ * owns it: another copy may have taken it over, and that copy closes it.
  */
 export async function closeMachineProxy(
   proxy: MachineProxy | undefined,
@@ -1740,9 +1805,14 @@ export async function closeMachineProxy(
   if (!proxy) return
   const stateDir = options.stateDir ?? proxy.stateDir ?? FLOW_STATE_DIR
   if (proxy.handle) {
+    const current = registry()
+    // Another copy of the plugin took the proxy over: it is not this copy
+    // that closes it any more.
+    if (proxy.token !== undefined && current.token !== undefined && current.token !== proxy.token) {
+      return
+    }
     await proxy.handle.close()
     clearProxyState(stateDir, proxy.token)
-    const current = registry()
     if (current.token === proxy.token) {
       current.handle = undefined
       current.token = undefined

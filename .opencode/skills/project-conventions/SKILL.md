@@ -26,6 +26,7 @@ ca.ts         the certificate authority of the machine and the trust store
 wizard.ts     the guided setup, with the questions
 wizard-cli.ts the guided setup, from the command line
 requirements.ts the requirements of a fresh machine and the questions of them
+levels.ts     the levels of the installation: the dependencies, the browsers
 distribution.ts the distribution of the machine: its packages and its trust store
 hidden.ts     the hidden input of the secrets of the wizard
 proxy.ts      the reverse proxy of the previews
@@ -44,8 +45,9 @@ install.sh    the installer
 - A feature of the pipeline belongs in `flow.ts`; a tool surface belongs in
   `index.ts`; a prompt or a marker belongs in `protocol.ts`; a configuration
   key belongs in `config.ts` and `types.ts`.
-- The setup of the machine belongs in `setup.ts`, its certificate in `ca.ts`
-  and the proxy of the previews in `proxy.ts`.
+- The setup of the machine belongs in `setup.ts`, its certificate in `ca.ts`,
+  the levels of the installation in `levels.ts` and the proxy of the previews
+  in `proxy.ts`.
 - The package has no runtime dependency. The dev dependencies are the test
   runner and the type checker.
 

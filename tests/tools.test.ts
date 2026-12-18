@@ -68,6 +68,9 @@ describe("the tools of the plugin", () => {
       "installTrustStore",
       "installDocker",
       "startDocker",
+      "installPackageDependencies",
+      "installBrowsers",
+      "installBrowserLibraries",
       "requiredTestCategories",
     ])
   })

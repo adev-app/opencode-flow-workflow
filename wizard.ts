@@ -13,6 +13,12 @@ import {
   type GithubCheck,
 } from "./github.ts"
 import { createHiddenInput } from "./hidden.ts"
+import {
+  INSTALLATION_LEVELS,
+  readLevelAnswers,
+  rememberLevelAnswer,
+  type LevelKey,
+} from "./levels.ts"
 import { startDetachedMachineProxy } from "./proxy.ts"
 import {
   REQUIREMENT_ACTIONS,
@@ -464,6 +470,35 @@ async function askRequirements(
 }
 
 /**
+ * The questions of the levels of the installation.
+ *
+ * The machine needs the npm dependencies of the installed copy of the plugin,
+ * the browsers of the e2e tests and the system libraries of those browsers.
+ * Every level is asked for on its own, and the answer of the human is
+ * remembered, so that a second run asks nothing again.
+ */
+async function askLevels(
+  reader: Reader,
+  output: NodeJS.WritableStream,
+  options: { stateDir: string },
+): Promise<Partial<Record<LevelKey, boolean>>> {
+  const remembered = readLevelAnswers(options.stateDir)
+  const answers: Partial<Record<LevelKey, boolean>> = {}
+  for (const level of INSTALLATION_LEVELS) {
+    const known = remembered[level.key]
+    let answer = known?.answer
+    if (!answer) {
+      const yes = await askYesNo(reader, output, level.question)
+      output.write("\n")
+      answer = yes ? "yes" : "no"
+      rememberLevelAnswer(options.stateDir, level.key, answer)
+    }
+    answers[level.key] = answer === "yes"
+  }
+  return answers
+}
+
+/**
  * The guided setup.
  *
  * The wizard never changes a setting of the machine without a confirmation,
@@ -507,6 +542,10 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     // human hears about a missing tool before the questions of the setup.
     const uid = await machineUserId(runner)
     const requirements = await askRequirements(reader, output, { runner, stateDir, uid })
+
+    // The levels of the installation. Every level gets a question of its own,
+    // and the answer of the human is remembered.
+    const levels = await askLevels(reader, output, { stateDir })
 
     const domain = await askValidated(reader, output, SETUP_QUESTIONS[0]!, setup.domain, validateDomain)
     if (domain) answers.domain = domain
@@ -754,6 +793,11 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
         ...(requirements.some((outcome) => outcome.key === "docker")
           ? { installDocker: false }
           : {}),
+        // The levels of the installation were asked as well: the wizard
+        // never asks about them twice.
+        installPackageDependencies: levels.packageDependencies === true,
+        installBrowsers: levels.browsers === true,
+        installBrowserLibraries: levels.browserLibraries === true,
       },
       // An answer that is different from the one that is already there is a
       // change the human asked for. A key is never overwritten silently.
@@ -764,6 +808,9 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       ...(options.runner ? { runner: options.runner } : {}),
       ...(options.resolveDns ? { resolveDns: options.resolveDns } : {}),
       ...(options.machineIps ? { machineIps: options.machineIps } : {}),
+      // The user that runs the wizard. The steps that need the root user
+      // say so when the wizard does not have it.
+      uid,
       confirm: async (request) => {
         const answer = await askYesNo(reader, output, request.question)
         output.write("\n")

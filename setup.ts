@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join } from "node:path"
 import { ensureCertificateAuthority, installTrustedCertificate } from "./ca.ts"
 import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile, requiredCategoriesOfAnswer } from "./config.ts"
 import { checkLocalDns } from "./dns.ts"
+import { INSTALLATION_LEVELS, installLevel, type LevelKey } from "./levels.ts"
 import { DOCKER_INSTALL_COMMAND } from "./requirements.ts"
 import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
 import type { SetupConfig, SetupOutcome, SetupQuestion, SetupReport } from "./types.ts"
@@ -36,6 +37,12 @@ export type SetupConsent = {
   installDocker?: boolean
   /** Start the daemon of Docker and enable it. */
   startDocker?: boolean
+  /** Install the npm dependencies of the installed copy of the plugin. */
+  installPackageDependencies?: boolean
+  /** Install the browsers of the e2e tests in the cache of the machine. */
+  installBrowsers?: boolean
+  /** Install the system libraries of the browsers. It needs the root user. */
+  installBrowserLibraries?: boolean
 }
 
 export type SetupOptions = {
@@ -45,6 +52,17 @@ export type SetupOptions = {
   stateDir?: string
   runner?: CommandRunner
   consent?: SetupConsent
+  /** The installed copy of the plugin. Its dependencies come with it. */
+  packageDir?: string
+  /** The cache of the browsers of Playwright, for the whole machine. */
+  browsersCacheDir?: string
+  /**
+   * The user that runs the setup.
+   *
+   * The tests give it, so that the steps that need the root user are the
+   * same on every machine that runs them.
+   */
+  uid?: number
   /** Ask the human when a step of the setup needs a confirmation. */
   confirm?: (request: { action: keyof SetupConsent; question: string }) => Promise<boolean>
   /**
@@ -796,6 +814,22 @@ export const CONSENT_QUESTIONS: Record<keyof SetupConsent, string> = {
   installDocker:
     "May Docker be installed with the official installation of Docker? It needs the network and the root user.",
   startDocker: "May the daemon of Docker be started and enabled?",
+  installPackageDependencies: "May the npm dependencies of the plugin be installed?",
+  installBrowsers: "May the browsers of the e2e tests be installed?",
+  installBrowserLibraries:
+    "May the system libraries of the browsers be installed? It needs the root user.",
+}
+
+/**
+ * The consent that every level of the installation needs.
+ *
+ * The levels are asked for on their own, and every one of them has a
+ * question of its own.
+ */
+export const LEVEL_CONSENTS: Record<LevelKey, keyof SetupConsent> = {
+  packageDependencies: "installPackageDependencies",
+  browsers: "installBrowsers",
+  browserLibraries: "installBrowserLibraries",
 }
 
 function outcome(action: string, ok: boolean, detail: string): SetupOutcome {
@@ -977,6 +1011,44 @@ export async function runMachineSetup(
     )
   }
 
+  // 3. The levels of the installation. The machine needs the npm
+  //    dependencies of the installed copy of the plugin, the browsers of the
+  //    e2e tests and the system libraries of those browsers. Every level is
+  //    asked for on its own, and the report names what was done, what was
+  //    kept and what could not be done.
+  //
+  //    The levels do not need the settings of the machine: they are part of
+  //    the installation of the package, and they run even when the setup of
+  //    the machine is not complete yet.
+  for (const level of INSTALLATION_LEVELS) {
+    const consent = LEVEL_CONSENTS[level.key]
+    if (!(await allowed(consent))) {
+      report.skipped.push(
+        outcome(
+          level.name,
+          true,
+          `${level.name} were not installed, because the step was not confirmed. ${level.purpose}.`,
+        ),
+      )
+      continue
+    }
+    const result = await installLevel(level.key, {
+      ...(options.packageDir ? { packageDir: options.packageDir } : {}),
+      ...(options.browsersCacheDir ? { cacheDir: options.browsersCacheDir } : {}),
+      ...(options.uid !== undefined ? { uid: options.uid } : {}),
+      runner,
+    })
+    if (!result.ok) {
+      report.failed.push(outcome(level.name, false, result.detail))
+      continue
+    }
+    if (result.changed) {
+      report.done.push(outcome(level.name, true, result.detail))
+    } else {
+      report.skipped.push(outcome(level.name, true, result.detail))
+    }
+  }
+
   const domain = merge.setup.domain
   const devDomain = devDomainOf(domain ?? "", merge.setup.devDomain)
   const projectsRoot = merge.setup.projectsRoot
@@ -987,13 +1059,13 @@ export async function runMachineSetup(
     return report
   }
 
-  // 2b. The web UI of OpenCode. It is a route of the proxy, not a preview:
+  // 4. The web UI of OpenCode. It is a route of the proxy, not a preview:
   // no container, no image and no build.
   const webUi = webUiOutcomes(merge.setup, domain, merge.removed)
   report.done.push(...webUi.done)
   report.skipped.push(...webUi.skipped)
 
-  // 3. The certificate authority of the machine.
+  // 5. The certificate authority of the machine.
   try {
     const authority = await ensureCertificateAuthority({
       dir: join(stateDir, CA_DIR),
@@ -1019,7 +1091,7 @@ export async function runMachineSetup(
       )
     }
 
-    // 4. The trust store of the machine.
+    // 6. The trust store of the machine.
     if (await allowed("installTrustStore")) {
       const trust = await installTrustedCertificate({
         certPath: authority.paths.caCert,
@@ -1061,7 +1133,7 @@ export async function runMachineSetup(
     )
   }
 
-  // 5. Docker.
+  // 7. Docker.
   const docker = await detectDocker(runner)
   let dockerRunning = docker.running
   if (!docker.installed) {
@@ -1100,7 +1172,7 @@ export async function runMachineSetup(
     report.skipped.push(outcome("docker", true, docker.detail))
   }
 
-  // 6. The folder of the projects.
+  // 8. The folder of the projects.
   if (projectsRoot) {
     try {
       mkdirSync(projectsRoot, { recursive: true })
@@ -1116,7 +1188,7 @@ export async function runMachineSetup(
     }
   }
 
-  // 7. The Docker network of the previews.
+  // 9. The Docker network of the previews.
   if (dockerRunning) {
     const network = await ensureDockerNetwork(dockerNetwork, runner)
     if (!network.ok) {
@@ -1128,7 +1200,7 @@ export async function runMachineSetup(
     }
   }
 
-  // 8. The local DNS. The previews are only reachable by their hostname
+  // 10. The local DNS. The previews are only reachable by their hostname
   // when the DNS of the machine points those names at the machine.
   const dnsIp = merge.setup.dnsIp
   if (domain && dnsIp) {
