@@ -1,7 +1,13 @@
 {
   "test": {
     "command": "npm test",
-    "timeoutMs": 900000
+    "timeoutMs": 900000,
+    "categories": [
+      { "name": "unit", "command": "npm run test:unit" },
+      { "name": "e2e", "command": "npm run test:e2e" },
+      { "name": "integration", "command": "npm run test:integration" },
+      { "name": "system", "command": "npm run test:system" }
+    ]
   },
   "checks": [
     { "name": "typecheck", "command": "npm run typecheck" }
