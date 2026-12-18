@@ -1016,7 +1016,15 @@ export function resolvePreviewEnv(
     if (variable.value === undefined) continue
     values[variable.name] = variable.value
   }
-  return { values, variables: previewEnvVariables(env), missing, problems: parsed.problems }
+  return {
+    values,
+    variables: parsed.variables.map((variable) => ({
+      name: variable.name,
+      source: variable.source,
+    })),
+    missing,
+    problems: parsed.problems,
+  }
 }
 
 /**
