@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest"
-import { buildImplementerPrompt, buildReviewerPrompt, parseVerdict } from "../protocol.ts"
+import {
+  buildImplementerPrompt,
+  buildReviewerPrompt,
+  MARKER_APPROVED,
+  MARKER_CHANGES,
+  parseCategoryVerdicts,
+  parseVerdict,
+} from "../protocol.ts"
 import type { FlowRecord } from "../types.ts"
 
 const FLOW: FlowRecord = {
@@ -61,6 +68,31 @@ describe("the prompt of the implementer", () => {
     const prompt = buildImplementerPrompt(FLOW, [{ name: "unit", command: "npm test" }])
     expect(prompt).not.toContain("FLOW_DEV_URL")
   })
+
+  it("names the categories of the machine and what the project has to do with them", () => {
+    const prompt = buildImplementerPrompt(
+      FLOW,
+      [
+        { name: "unit", command: "npm run test:unit" },
+        { name: "e2e", command: "npm run test:e2e" },
+      ],
+      { url: "https://my-app.dev.local.test/", host: "my-app.dev.local.test" },
+      { requiredCategories: ["unit", "e2e", "integration", "system"] },
+    )
+    expect(prompt).toContain("The machine requires these categories: unit, e2e, integration, system")
+    expect(prompt).toContain("This project has these")
+    expect(prompt).toContain("npm run test:e2e")
+    expect(prompt).toContain("A test that starts a server of its own does not test the preview")
+    expect(prompt).toContain("the report says so with the reason")
+  })
+
+  it("has no rule of the categories when the machine requires nothing", () => {
+    const prompt = buildImplementerPrompt(FLOW, [{ name: "unit", command: "npm run test:unit" }], undefined, {
+      requiredCategories: [],
+    })
+    expect(prompt).toContain("The machine requires no category of the tests")
+    expect(prompt).not.toContain("A category that the machine requires")
+  })
 })
 
 describe("the prompt of the reviewer", () => {
@@ -93,5 +125,89 @@ describe("the prompt of the reviewer", () => {
     expect(prompt).toContain("FAIL")
     expect(prompt).toContain("e2e")
     expect(prompt).toContain("the e2e tests fail")
+  })
+
+  it("names the categories that the machine requires and asks for a verdict for each", () => {
+    const prompt = buildReviewerPrompt(FLOW, {
+      report: "the report",
+      tests: [],
+      checks: [],
+      diffStat: "the diff",
+      baseSha: "abc123",
+      requiredCategories: ["unit", "e2e"],
+    })
+    expect(prompt).toContain("The machine requires these categories: unit, e2e")
+    expect(prompt).toContain("- `<the category>`: accepted")
+    expect(prompt).toContain("rejected")
+    expect(prompt).toContain("is skipped silently")
+  })
+
+  it("names the categories that the project does not have yet", () => {
+    const prompt = buildReviewerPrompt(FLOW, {
+      report: "the report",
+      tests: [],
+      checks: [],
+      diffStat: "the diff",
+      baseSha: "abc123",
+      requiredCategories: ["unit", "e2e", "system"],
+      categories: [{ name: "unit", command: "npm run test:unit" }],
+    })
+    expect(prompt).toContain("The project has these categories: unit")
+    expect(prompt).toContain("The categories that the project does not have yet: e2e, system")
+    expect(prompt).toContain("A required category that the project does not have is rejected")
+  })
+
+  it("has no rule of the categories when the machine requires nothing", () => {
+    const prompt = buildReviewerPrompt(FLOW, {
+      report: "the report",
+      tests: [],
+      checks: [],
+      diffStat: "the diff",
+      baseSha: "abc123",
+      requiredCategories: [],
+    })
+    expect(prompt).toContain("The machine requires no category of the tests")
+    expect(prompt).not.toContain("- `<the category>`: accepted")
+  })
+})
+
+describe("the verdict of the reviewer", () => {
+  it("reads the marker that ends the answer", () => {
+    expect(parseVerdict(`the change is good\n\n${MARKER_APPROVED}`).approved).toBe(true)
+    expect(parseVerdict(`the change is wrong\n\n${MARKER_CHANGES}`).approved).toBe(false)
+  })
+
+  it("is not taken for an approval when the reviewer quotes the marker of the approval", () => {
+    // The reviewer explains itself with the marker of the approval and then
+    // asks for changes: the verdict is the marker that ends the answer.
+    const answer = `I am not writing ${MARKER_APPROVED} here.\n\nThe e2e suite is wrong\n\n${MARKER_CHANGES}`
+    const verdict = parseVerdict(answer)
+    expect(verdict.found).toBe(true)
+    expect(verdict.approved).toBe(false)
+    expect(verdict.findings).toContain("The e2e suite is wrong")
+  })
+
+  it("is not taken for a request for changes when the reviewer quotes the marker of the changes", () => {
+    const answer = `I could have written ${MARKER_CHANGES}, but the change is good.\n\n${MARKER_APPROVED}`
+    const verdict = parseVerdict(answer)
+    expect(verdict.found).toBe(true)
+    expect(verdict.approved).toBe(true)
+  })
+})
+
+describe("the verdicts of the reviewer about the categories", () => {
+  it("reads the categories that the reviewer accepted and the ones it rejected", () => {
+    const verdicts = parseCategoryVerdicts(
+      ["- `unit`: accepted", "- `e2e`: rejected — the suite starts its own server"].join("\n"),
+    )
+    expect(verdicts).toEqual([
+      { name: "unit", accepted: true },
+      { name: "e2e", accepted: false, reason: "the suite starts its own server" },
+    ])
+  })
+
+  it("reads nothing when the reviewer names no category", () => {
+    expect(parseCategoryVerdicts("The change is good.")).toEqual([])
+    expect(parseCategoryVerdicts("")).toEqual([])
   })
 })

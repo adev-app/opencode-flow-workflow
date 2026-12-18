@@ -134,6 +134,26 @@ function structureBlock(dir: string, info: ProjectInfo): string {
   return ["```text", ...lines, "```"].join("\n")
 }
 
+/**
+ * The categories of the tests of the project, in the words of the agents.
+ *
+ * Every category names the script that runs it, so that the implementer
+ * knows what to run and what to build.
+ */
+function categoriesBlock(info: ProjectInfo): string {
+  if (info.testCategories.length === 0) {
+    return "The project has no category of tests yet. The machine requires them: the implementer builds the ones that are missing."
+  }
+  const lines = info.testCategories.map(
+    (category) => `- \`${category.name}\` — \`${category.command}\``,
+  )
+  lines.push("")
+  lines.push(
+    "The machine requires the categories unit, e2e, integration and system. The categories that this project does not have are built by the implementer.",
+  )
+  return lines.join("\n")
+}
+
 function boundariesBlock(info: ProjectInfo): string {
   const source = info.sourceFolder ?? "src"
   const lines = [
@@ -209,7 +229,9 @@ The pipeline builds this project in a container and serves it under its own host
 - \`FLOW_PROXY_CA\` — the certificate of the machine
 - \`NODE_EXTRA_CA_CERTS\`, \`SSL_CERT_FILE\`, \`CURL_CA_BUNDLE\` — the certificate of the machine
 
-The e2e, unit, integration and system tests of this project run against the preview: they use \`FLOW_DEV_URL\` and they trust the certificate of the machine.`
+The e2e, unit, integration and system tests of this project run against the preview: they use \`FLOW_DEV_URL\` and they trust the certificate of the machine. A test that starts a server of its own does not test the preview.
+
+A category that the machine requires and that this project does not have is built, with a test that checks the behaviour of the project. When that is not possible, the report says so with the reason.`
 }
 
 function fill(template: string, values: Record<string, string>): string {
@@ -284,6 +306,7 @@ export function scaffoldProject(dir: string, options: { force?: boolean } = {}):
         STRUCTURE: structureBlock(dir, info),
         BOUNDARIES: boundariesBlock(info),
         COMMANDS: commandsBlock(info),
+        CATEGORIES: categoriesBlock(info),
         DESIGN: designBlock(info),
       }),
     )

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
+import { requiredCategoriesOfAnswer } from "../config.ts"
 import { addTools } from "../index.ts"
+import { validateAnswers } from "../setup.ts"
 
 type Tool = {
   name: string
@@ -25,6 +27,7 @@ describe("the tools of the plugin", () => {
       "flow_setup",
       "flow_preview",
       "flow_github",
+      "flow_prepare",
     ])
   })
 
@@ -65,7 +68,13 @@ describe("the tools of the plugin", () => {
       "installTrustStore",
       "installDocker",
       "startDocker",
+      "requiredTestCategories",
     ])
+  })
+
+  it("takes the confirmation of the migration of a project", () => {
+    const prepare = toolsOfThePlugin().find((tool) => tool.name === "flow_prepare")
+    expect(Object.keys(prepare?.input.properties ?? {})).toEqual(["confirm", "previewSkill"])
   })
 
   it("takes the actions of the previews", () => {
@@ -81,5 +90,29 @@ describe("the tools of the plugin", () => {
     const action = github?.input.properties?.action as { enum: string[] }
     expect(action.enum).toEqual(["status", "clone", "create", "push", "sync"])
     expect(Object.keys(github?.input.properties ?? {})).toContain("repository")
+  })
+})
+
+describe("the categories of the tests of the machine", () => {
+  it("accepts the same answers in the tool and in the setup of the machine", () => {
+    // The tool `flow_setup` and the setup of the machine read the answer with
+    // one function, so that what the tool accepts, the setup accepts too.
+    for (const value of [["unit", "e2e"], [], ["not a name"], "unit"]) {
+      const answer = requiredCategoriesOfAnswer(value)
+      const { values, questions } = validateAnswers({ requiredTestCategories: value })
+      if (answer.ok) {
+        expect(questions.length, JSON.stringify(value)).toBe(0)
+        expect(values.requiredTestCategories, JSON.stringify(value)).toEqual(answer.value)
+      } else {
+        expect(questions.length, JSON.stringify(value)).toBe(1)
+        expect(values.requiredTestCategories, JSON.stringify(value)).toBeUndefined()
+      }
+    }
+  })
+
+  it("takes an empty list in the tool: the rule of the categories is off", () => {
+    const answer = requiredCategoriesOfAnswer([])
+    expect(answer.ok).toBe(true)
+    if (answer.ok) expect(answer.value).toEqual([])
   })
 })

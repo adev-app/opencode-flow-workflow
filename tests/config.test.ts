@@ -1,5 +1,17 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { defaultConfig, mergeConfig, parseModelRef, parseTestCategories, slugify, testCategoriesOf } from "../config.ts"
+import {
+  defaultConfig,
+  mergeConfig,
+  parseModelRef,
+  parseTestCategories,
+  requiredCategoriesOfAnswer,
+  slugify,
+  testCategoriesOf,
+  testCategoriesOfProject,
+} from "../config.ts"
 
 describe("the three levels of the configuration", () => {
   it("merges the fields of the machine over the defaults of the code", () => {
@@ -47,6 +59,37 @@ describe("the three levels of the configuration", () => {
     expect(testCategoriesOf(config)).toEqual([{ name: "unit", command: "npm test" }])
   })
 
+  it("reads the categories of a project again while a task runs", () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-config-"))
+    // A project without a configuration file names no category.
+    expect(testCategoriesOfProject(directory)).toBeUndefined()
+
+    const path = join(directory, ".opencode")
+    mkdirSync(path, { recursive: true })
+    writeFileSync(
+      join(path, "flow.json"),
+      JSON.stringify({ test: { categories: [{ name: "unit", command: "npm test" }] } }),
+    )
+    expect(testCategoriesOfProject(directory)).toEqual([{ name: "unit", command: "npm test" }])
+
+    // The implementer adds a category: the flow has to see it.
+    writeFileSync(
+      join(path, "flow.json"),
+      JSON.stringify({
+        test: {
+          categories: [
+            { name: "unit", command: "npm test" },
+            { name: "e2e", command: "npm run test:e2e" },
+          ],
+        },
+      }),
+    )
+    expect(testCategoriesOfProject(directory)).toEqual([
+      { name: "unit", command: "npm test" },
+      { name: "e2e", command: "npm run test:e2e" },
+    ])
+  })
+
   it("runs the categories of the configuration instead of the whole command", () => {
     const config = mergeConfig(defaultConfig(), {
       test: {
@@ -82,5 +125,24 @@ describe("the three levels of the configuration", () => {
       variant: "variant",
     })
     expect(parseModelRef("grok-code")).toBeUndefined()
+  })
+})
+
+describe("the answer about the categories of the tests", () => {
+  it("takes the names of the categories", () => {
+    const answer = requiredCategoriesOfAnswer(["unit", "e2e", "e2e", "not a name"])
+    expect(answer.ok).toBe(true)
+    if (answer.ok) expect(answer.value).toEqual(["unit", "e2e"])
+  })
+
+  it("takes an empty list: the rule of the categories is off", () => {
+    const answer = requiredCategoriesOfAnswer([])
+    expect(answer.ok).toBe(true)
+    if (answer.ok) expect(answer.value).toEqual([])
+  })
+
+  it("refuses a value that is not a list of names", () => {
+    expect(requiredCategoriesOfAnswer("unit").ok).toBe(false)
+    expect(requiredCategoriesOfAnswer(["not a name"]).ok).toBe(false)
   })
 })

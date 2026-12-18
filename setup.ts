@@ -2,7 +2,7 @@ import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, 
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { ensureCertificateAuthority, installTrustedCertificate } from "./ca.ts"
-import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
+import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile, requiredCategoriesOfAnswer } from "./config.ts"
 import { checkLocalDns } from "./dns.ts"
 import { DOCKER_INSTALL_COMMAND } from "./requirements.ts"
 import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
@@ -519,6 +519,24 @@ export function validateAnswers(raw: Record<string, unknown>): {
       continue
     }
     values[key] = name
+  }
+
+  // The categories of the tests that every project of the machine has. The
+  // names come from the outside, so they are checked before they are used.
+  // The rule is the rule of the tool `flow_setup`: what the tool accepts,
+  // the setup accepts too. An empty list is a choice: the rule of the
+  // categories is off.
+  const requiredCategories = raw.requiredTestCategories
+  if (requiredCategories !== undefined && requiredCategories !== null) {
+    const answer = requiredCategoriesOfAnswer(requiredCategories)
+    if (answer.ok) {
+      values.requiredTestCategories = answer.value
+    } else {
+      questions.push({
+        ...question("requiredTestCategories"),
+        reason: answer.reason,
+      })
+    }
   }
 
   return { values, questions }

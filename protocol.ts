@@ -1,8 +1,39 @@
+import { missingCategories } from "./policy.ts"
 import type { CheckOutcome, FlowRecord, PreviewInfo, TestCommand, TestOutcome } from "./types.ts"
 
 export const MARKER_REPORT = "<!--FLOW:IMPLEMENTATION_REPORT-->"
 export const MARKER_APPROVED = "<!--FLOW:VERDICT:APPROVED-->"
 export const MARKER_CHANGES = "<!--FLOW:VERDICT:CHANGES_REQUESTED-->"
+
+/**
+ * The markers that the verdict of the reviewer may end with.
+ *
+ * The reviewer answers with one of them: the change is approved, or the
+ * reviewer asks for changes. The pipeline waits for both of them, so that a
+ * verdict that asks for changes is never taken for a missing marker.
+ */
+export const VERDICT_MARKERS = [MARKER_APPROVED, MARKER_CHANGES]
+
+/**
+ * The markers of a worker, in words for a prompt.
+ *
+ * A worker that ends its answer with one of them is heard; a worker that
+ * ends it with none of them is asked again.
+ */
+export function markerList(markers: string[]): string {
+  return markers.map((marker) => `\`${marker}\``).join(" or ")
+}
+
+/**
+ * The prompt that asks a worker again for its answer.
+ *
+ * The prompt names every marker that the worker may end its answer with, so
+ * that a worker that ends its verdict with the marker of the changes is not
+ * asked for the marker of the approval.
+ */
+export function missingMarkerPrompt(markers: string[]): string {
+  return `Your previous answer did not contain the marker ${markerList(markers)}. Answer again with the complete result and end with one of the markers on its own line.`
+}
 
 function list(items: string[] | undefined, empty: string): string {
   if (!items || items.length === 0) return empty
@@ -44,6 +75,42 @@ export function testCommandText(categories: TestCommand[]): string {
   return categories.map((category) => `\`${category.command}\` (${category.name})`).join(", ")
 }
 
+/**
+ * The section that tells the implementer what the categories of the machine
+ * are and what the project has to do with them.
+ *
+ * The words are the words of the agents: the tests run against the preview
+ * of the worktree, and a category that is missing is built.
+ *
+ * A machine that requires no category at all has no rule of the categories:
+ * the section says so and asks for nothing.
+ */
+export function testCategoryBlock(
+  categories: TestCommand[],
+  required: string[] | undefined,
+  preview?: PreviewInfo,
+): string {
+  if (categories.length === 0) return ""
+  const present = testCommandText(categories)
+  const against = preview
+    ? "The tests of the project run against the preview of the worktree: they use `FLOW_DEV_URL` and they trust the certificate of the machine. A test that starts a server of its own does not test the preview."
+    : "The tests of the project run against the preview of the worktree when the machine has one. A test that starts a server of its own does not test the preview."
+  if (!required || required.length === 0) {
+    return `## The categories of the tests
+
+The machine requires no category of the tests: the rule of the categories is off. This project has these: ${present}.
+
+${against}`
+  }
+  return `## The categories of the tests
+
+The machine requires these categories: ${required.join(", ")}. This project has these: ${present}.
+
+${against}
+
+A category that the machine requires and that the project does not have is built, with a test that checks the behaviour of the project. When that is not possible, the report says so with the reason.`
+}
+
 /** The results of the categories of the tests, in words for the human. */
 export function describeTestResults(outcomes: TestOutcome[]): string {
   if (outcomes.length === 0) return "The project has no test category configured."
@@ -59,8 +126,10 @@ export function buildImplementerPrompt(
   flow: FlowRecord,
   tests: TestCommand[],
   preview?: PreviewInfo,
+  options?: { requiredCategories?: string[] },
 ): string {
   const spec = flow.spec
+  const categories = testCategoryBlock(tests, options?.requiredCategories, preview)
   return `You implement one task. Your working directory is already your isolated git worktree. Do not change directory, do not touch the parent checkout, do not touch other worktrees.
 
 # Task
@@ -83,7 +152,7 @@ ${list(spec.constraints, "- (none given)")}
 ${list(spec.outOfScope, "- (none given)")}
 
 ${spec.notes ? `## Notes from the orchestrator\n\n${spec.notes}\n` : ""}
-${previewBlock(preview) ? `${previewBlock(preview)}\n\n` : ""}## How to work
+${previewBlock(preview) ? `${previewBlock(preview)}\n\n` : ""}${categories ? `${categories}\n\n` : ""}## How to work
 
 1. Read the code around the area you have to change, and the project's own instructions.
 2. Load the standards skills that apply to your change with the \`skill\` tool before you write code: \`secure-coding\`, \`ux-heuristics\`, \`accessibility\`, \`react-standards\`, \`shadcn-conventions\`.
@@ -135,6 +204,37 @@ ${MARKER_REPORT}
 `
 }
 
+/**
+ * The section of the prompt of the reviewer that names the categories of the
+ * tests.
+ *
+ * The machine names the categories that it requires, the project names the
+ * ones that it has, and the ones that the project does not have yet are
+ * named as well: the reviewer rejects a required category that is missing.
+ *
+ * A machine that requires no category at all has no rule of the categories:
+ * there is nothing to name and nothing to reject.
+ */
+export function categoriesBlock(required: string[], categories: TestCommand[]): string {
+  if (required.length === 0) {
+    return "The machine requires no category of the tests: the rule of the categories is off."
+  }
+  const present = categories.map((category) => category.name)
+  const missing = missingCategories(required, categories)
+  return `The machine requires these categories: ${required.join(", ")}.
+The project has these categories: ${present.length === 0 ? "none" : present.join(", ")}.
+The categories that the project does not have yet: ${missing.length === 0 ? "none" : missing.join(", ")}.
+
+Every required category has to exist, has to run against the preview of the worktree, and its test has to check the behaviour of the project. A test that is empty, that is skipped silently or that only checks that the process starts does not count.
+
+Name every required category with its result, one line for each, in this form:
+
+- \`<the category>\`: accepted
+- \`<the category>\`: rejected — the reason why it is not accepted
+
+A category that you reject is not merged: the change goes back to the implementer. A required category that the project does not have is rejected as well, when the implementer did not build it.`
+}
+
 export function buildReviewerPrompt(
   flow: FlowRecord,
   data: {
@@ -144,6 +244,10 @@ export function buildReviewerPrompt(
     diffStat: string
     baseSha: string
     preview?: PreviewInfo
+    /** The categories of the tests that the machine requires. */
+    requiredCategories?: string[]
+    /** The categories of the tests that the project has. */
+    categories?: TestCommand[]
   },
 ): string {
   const spec = flow.spec
@@ -199,6 +303,10 @@ ${
 
 ${checkLines}
 
+# The categories of the tests
+
+${categoriesBlock(data.requiredCategories ?? [], data.categories ?? [])}
+
 # The diff
 
 \`\`\`
@@ -235,15 +343,60 @@ export function parseReport(text: string): string {
 
 export type Verdict = { approved: boolean; findings: string; found: boolean }
 
+/**
+ * Read the verdict of the reviewer.
+ *
+ * The verdict is the marker that ends the answer, so the last marker of the
+ * text is the one that counts. A reviewer that quotes a marker while it
+ * explains itself, and then asks for changes, is not taken for an approval.
+ */
 export function parseVerdict(text: string): Verdict {
   if (!text) return { approved: false, findings: "", found: false }
-  const approvedIndex = text.indexOf(MARKER_APPROVED)
-  const changesIndex = text.indexOf(MARKER_CHANGES)
-  if (approvedIndex !== -1 && (changesIndex === -1 || approvedIndex < changesIndex)) {
+  const approvedIndex = text.lastIndexOf(MARKER_APPROVED)
+  const changesIndex = text.lastIndexOf(MARKER_CHANGES)
+  if (approvedIndex !== -1 && (changesIndex === -1 || approvedIndex > changesIndex)) {
     return { approved: true, findings: text.slice(0, approvedIndex).trim(), found: true }
   }
   if (changesIndex !== -1) {
     return { approved: false, findings: text.slice(0, changesIndex).trim(), found: true }
   }
   return { approved: false, findings: text.trim(), found: false }
+}
+
+/** What the reviewer said about one category of the tests. */
+export type CategoryVerdict = {
+  /** The name of the category. */
+  name: string
+  /** True when the reviewer accepted the category. */
+  accepted: boolean
+  /** The reason of the reviewer, when it gave one. */
+  reason?: string
+}
+
+/**
+ * The verdicts of the reviewer about the categories of the tests.
+ *
+ * The reviewer writes one line for every category, and the pipeline reads
+ * them: a category that the reviewer rejected blocks the merge, even when the
+ * reviewer approves the change in the end.
+ */
+export function parseCategoryVerdicts(text: string): CategoryVerdict[] {
+  if (!text) return []
+  const out: CategoryVerdict[] = []
+  for (const line of text.split("\n")) {
+    const match = /^\s*[-*]\s*`?([A-Za-z0-9_-]+)`?\s*:\s*(accepted|rejected)\b(.*)$/i.exec(line)
+    if (!match) continue
+    const name = match[1]
+    if (!name) continue
+    const reason = (match[3] ?? "")
+      .trim()
+      .replace(/^[—–\-:]\s*/, "")
+      .trim()
+    out.push({
+      name,
+      accepted: match[2]!.toLowerCase() === "accepted",
+      ...(reason ? { reason } : {}),
+    })
+  }
+  return out
 }

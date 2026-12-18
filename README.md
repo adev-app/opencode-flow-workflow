@@ -413,6 +413,139 @@ After the merge, the pipeline builds the project of the base checkout,
 starts the production preview and reports its URL. A failure of the
 production preview is reported, but it never blocks the merge.
 
+## The review
+
+The reviewer reads the report of the implementer, the diff, the test results
+and the preview of the worktree, and ends its answer with one of two
+verdicts:
+
+- `<!--FLOW:VERDICT:APPROVED-->` — the change is approved and the merge
+  proceeds.
+- `<!--FLOW:VERDICT:CHANGES_REQUESTED-->` — the reviewer requests changes.
+  The findings of the reviewer, as they are, go back to the implementer as
+  the prompt of a fix round, and the reviewer reviews the answer in the same
+  session.
+
+The loop ends when the reviewer approves, or it escalates when the limit of
+the review rounds is reached. An answer without a verdict marker is asked
+again once, naming both markers; when the reviewer still writes no verdict,
+the flow escalates.
+
+## The rules of the tests
+
+The categories of the tests are a **rule of the machine** and not a wish of a
+project. The configuration of the machine holds the categories that every
+project of the machine has:
+
+```jsonc
+// ~/.config/opencode/flow.json
+"setup": {
+  "requiredTestCategories": ["unit", "e2e", "integration", "system"]
+}
+```
+
+The wizard shows them and lets the human change them. A machine that requires
+nothing at all holds an empty list, and the rule of the categories is off:
+no criterion, no verdict per category and no block.
+
+A machine that requires at least one category appends the **criterion of the
+categories** to the spec of the task:
+
+> The tests of every category that the machine requires (unit, e2e, integration, system) exist, run against the preview of the worktree (the local domain of the machine, the URL in `FLOW_DEV_URL`) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts. The categories that the project does not have yet (integration, system) are built.
+
+The criterion is built from the categories that the machine requires, not
+from the ones the project happens to have: a required category that the
+project does not have yet is named in the criterion and on the checklist of
+the reviewer, and the reviewer rejects the task when it is still missing.
+The criterion stands in the prompt of the implementer and on the checklist of
+the reviewer, and it **blocks the merge**: a category that the reviewer
+rejects goes back to the implementer, even when the reviewer approves the
+change in the end.
+
+The summary of the flow names every category with its result, the categories
+that are missing and the ones that the reviewer accepted:
+
+```text
+Tests: unit: passed, e2e: passed
+Test categories: unit, e2e
+Required test categories: unit, e2e, integration, system
+Required categories that are missing: integration, system
+Categories the reviewer accepted: unit, e2e
+```
+
+### The rules of the agents
+
+The three roles carry the rule of the categories:
+
+| Role | What it does with the categories |
+| --- | --- |
+| `orchestrator` | Puts the categories of the tests into the spec of the task. A change whose categories do not run against the preview is not accepted |
+| `implementer` | Runs the tests against the preview of the worktree (`FLOW_DEV_URL`), and not against a server that the project brings itself. A category that is missing is built, with a test that checks the behaviour of the project. When that is impossible, the report says so with the reason |
+| `reviewer` | Checks every required category: that it exists, that it runs against the preview, and that its test checks the behaviour of the project (it is not empty, it is not skipped silently, it does not only check that the process starts). It names every category with its result |
+
+## The migration of a project
+
+A project that comes from outside has no `.opencode/flow.json`, and its tests
+do not know the preview of the worktree. The tool `flow_prepare` brings it to
+that shape in one guided step:
+
+```text
+flow_prepare
+```
+
+It reads the project — its package manager, its scripts, the folders of its
+tests, its frameworks, its Dockerfile and its compose file — and writes the
+configuration of the flow into it:
+
+- the **categories of the tests** from the test landscape of the project
+- the **checks** from the scripts that the project has
+- the **override of the preview** from the stack of the project
+
+The landscape knows the categories from the scripts, from the folders of the
+tests and from the configuration files of its frameworks. A project with a
+playwright configuration and an `e2e` folder has the category `e2e`, even
+when it names no script for it; a generic folder without a script or a
+configuration file that names it is not taken for the unit category.
+
+The report about the e2e suite is decided by the presence of a configuration
+file of the suite and not only by the category: a project whose suite lives
+in a `tests/` folder with a playwright configuration is reported, even when
+it names no script for it, with the file and the line that decide it and
+with what the implementer has to change.
+
+The tool never overwrites a value that the human has set, it keeps the keys
+that it does not know, and it reports every change as a difference that can be
+read:
+
+```text
+test.categories: (not there) → unit: "npm test", e2e: "npx playwright test"
+preview.stack: (not there) → "next"
+```
+
+It also reports whether the **e2e suite of the project runs against the
+preview**. A suite that brings its own server and its own base URL is named
+with the file and the line that decide it, and with what the implementer has
+to change:
+
+```text
+The e2e suite of the project does not run against the preview of the worktree.
+  playwright.config.ts:5 decides it: baseURL: "http://localhost:3000"
+  The suite starts a server of its own, so it never reaches the preview of the worktree.
+  The suite has its own base URL: http://localhost:3000
+  What the implementer has to change: the base URL of the suite has to be `process.env.FLOW_DEV_URL` and not `http://localhost:3000`, and the `webServer` block has to go, so that the suite runs against the preview of the worktree.
+```
+
+The rules of the preview go into **`.opencode/skills/preview/SKILL.md`**, a
+file of their own. The `AGENTS.md` of the project and its conventions are
+never touched.
+
+The tool writes nothing without a confirmation of the human: the first call
+reports the plan, and the second one writes it.
+
+```text
+flow_prepare: confirm true
+```
+
 ### The proxy
 
 The proxy starts with the plugin, when the machine is set up, and it starts
@@ -448,12 +581,18 @@ configuration, the project conventions, the design gate and the `AGENTS.md`
 of the project from what the project already contains. The `flow_init` tool
 does the same without starting a flow.
 
+A project that comes from outside needs one guided step: the `flow_prepare`
+tool reads it, detects its test landscape and writes the configuration of the
+flow into it — after the human has seen the differences.
+
 ## What is in the package
 
 ```text
 flow/
 ├── index.ts, flow.ts, config.ts, runner.ts, protocol.ts, scaffold.ts, types.ts
 │   the plugin: the state machine of the pipeline
+├── policy.ts          the policy of the categories of the tests
+├── prepare.ts         the migration of a project that is not tailored to the plugin
 ├── github.ts         GitHub: the token, the API, the clone, the push, the sync
 ├── setup.ts, ca.ts, dns.ts, wizard.ts, wizard-cli.ts
 │   the setup of the machine: the wizard, the certificate authority, Docker
@@ -532,11 +671,12 @@ Three levels, merged field by field:
 The `setup` section of the machine file holds the settings of the machine:
 the domain, the DNS server, the folder of the projects, the ports of the
 proxy, the password of the proxy, the host, the user name and the password
-of the web UI of OpenCode, and the account or the organization of GitHub
-that the token belongs to. The wizard writes them, and it never overwrites a
-key that is already there. The token itself never comes into the
-configuration: it lives in the file of the GitHub CLI. A file that holds a
-password keeps the mode 0600.
+of the web UI of OpenCode, the account or the organization of GitHub
+that the token belongs to, and the categories of the tests that every project
+of the machine has (`requiredTestCategories`). The wizard writes them, and it
+never overwrites a key that is already there. The token itself never comes
+into the configuration: it lives in the file of the GitHub CLI. A file that
+holds a password keeps the mode 0600.
 
 See [docs/plugin.md](docs/plugin.md) for every key.
 

@@ -153,6 +153,7 @@ You may not touch the application code.
 | --- | --- |
 | `.opencode/flow.json` — the categories of the tests, the checks, the limits | the source of the application, under `src/`, `app/`, `packages/` or similar |
 | `.opencode/skills/project-conventions/SKILL.md` | the tests of the application |
+| `.opencode/skills/preview/SKILL.md` — the rules of the preview | the components, the routes, the configuration of the product |
 | `AGENTS.md` | the components, the routes, the configuration of the product |
 | the documentation under `docs/` | anything the implementer is working on |
 | the scripts of the project under `scripts/` | the lockfile of the project |
@@ -204,11 +205,23 @@ per question, with concrete options instead of open text:
   budgets, compatibility, deadlines.
 - **Test command** — how the project is verified. If the project does not
   declare one, propose the command you found or the most likely one.
+- **Test categories** — the categories of the tests of the project: `unit`,
+  `e2e`, `integration` and `system`. They are a part of the spec, because the
+  machine requires them: the plugin appends the criterion of the categories to
+  the spec of every task, and the criterion names the categories that the
+  machine requires and the ones that the project does not have yet. The
+  criterion says that the tests of every category exist, run against the
+  preview of the worktree and are meaningful.
 - **Risks** — what could break, and what is explicitly out of scope.
 
 Then write the **task spec** as a short structured block and ask the human for
 approval. Do not start anything before the human says yes. If the human changes
 something, update the spec and ask again.
+
+A change whose categories do not run against the preview of the worktree is
+not accepted: the reviewer sends it back, and the pipeline does not merge it.
+The categories of the machine are in `setup.requiredTestCategories` of the
+configuration of the machine, and the wizard asks for them.
 
 ## Phase 2 — start
 
@@ -226,6 +239,24 @@ After that call: stop and wait. You do not run the pipeline yourself, you do not
 spawn an implementer or a reviewer yourself, and you do not edit the
 application code. The pipeline sends you updates; each update arrives as a
 message you relay to the human.
+
+## A project that is not tailored to the plugin
+
+A project that comes from outside has no `.opencode/flow.json`, and its tests
+do not know the preview of the worktree. The tool `flow_prepare` reads the
+project — its package manager, its scripts, the folders of its tests, its
+frameworks, its Dockerfile and its compose file — and writes the configuration
+of the flow into it: the categories of the tests, the checks of the project
+and the override of the preview.
+
+Call it without a confirmation first: the tool reports what it would do and
+writes nothing. Show the differences to the human, and call it again with the
+confirmation when the human agrees. A value that the human has set is never
+overwritten, and the keys that the tool does not know stay as they are.
+
+The rules of the preview go into `.opencode/skills/preview/SKILL.md`, a file
+of its own. The `AGENTS.md` of the project and its conventions are never
+touched.
 
 ## GitHub
 

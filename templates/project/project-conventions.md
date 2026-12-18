@@ -46,6 +46,18 @@ preview: they use `FLOW_DEV_URL` and they trust the certificate of the
 machine. A test that needs the application reads the URL of the preview from
 `FLOW_DEV_URL` and never builds a URL of its own.
 
+A test that starts a server of its own does not test the preview.
+
+## The categories of the tests
+
+{{CATEGORIES}}
+
+A category that the machine requires and that this project does not have is
+built, with a test that checks the behaviour of the project. A test that is
+empty, that is skipped silently or that only checks that the process starts
+does not count. When a category cannot be built, the report of the implementer
+says so with the reason.
+
 {{DESIGN}}
 
 ## The gate that catches the rest

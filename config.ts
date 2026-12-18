@@ -19,6 +19,12 @@ export const STATE_DIR = process.env.XDG_STATE_HOME
 /** The state of the flow itself: the certificate authority and the routes. */
 export const FLOW_STATE_DIR = join(STATE_DIR, "flow")
 
+/**
+ * The categories of the tests that the machine requires, when it says nothing
+ * else about it.
+ */
+export const DEFAULT_REQUIRED_TEST_CATEGORIES = ["unit", "e2e", "integration", "system"]
+
 export function defaultConfig(): FlowConfig {
   return {
     test: { command: undefined, timeoutMs: 600_000, env: {} },
@@ -95,12 +101,99 @@ export function testCategoriesOf(config: FlowConfig, command?: string): TestComm
   return single ? [{ name: "unit", command: single }] : []
 }
 
+/**
+ * The categories of the tests that the configuration of a project names.
+ *
+ * The file of a project is read again while a task runs: the implementer may
+ * add a category to it. A file that is not there, that is broken or that
+ * names no category leaves the categories of the caller alone.
+ */
+export function testCategoriesOfProject(dir: string): TestCommand[] | undefined {
+  const file = readJsonFile(join(dir, ".opencode", "flow.json"))
+  if (file === undefined) return undefined
+  return parseTestCategories(asRecord(asRecord(file).test).categories)
+}
+
+/**
+ * The categories of the tests that the machine requires.
+ *
+ * The names come from the outside, so they are checked before they are used:
+ * a name holds letters, digits and hyphens, and it appears once.
+ *
+ * An array that holds nothing usable returns an empty list: the human asked
+ * for no category at all, and that is a choice. A value that is not an array
+ * returns undefined, so that the level below keeps its value.
+ */
+export function parseRequiredTestCategories(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== "string") continue
+    const name = entry.trim().toLowerCase()
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) continue
+    if (out.includes(name)) continue
+    out.push(name)
+  }
+  return out
+}
+
+/**
+ * The categories of the tests that the machine requires.
+ *
+ * They come from the configuration of the machine. A machine that says
+ * nothing about it requires the four categories of the policy.
+ */
+export function requiredCategoriesOf(config: FlowConfig): string[] {
+  return config.setup.requiredTestCategories ?? [...DEFAULT_REQUIRED_TEST_CATEGORIES]
+}
+
+/** The answer of the human about the categories of the tests. */
+export type RequiredCategoriesAnswer =
+  | { ok: true; value: string[] }
+  | { ok: false; reason: string }
+
+/**
+ * The categories of the tests that the machine requires, from an answer.
+ *
+ * The tool `flow_setup` and the setup of the machine read the answer with
+ * this one function, so that they accept the same answers.
+ *
+ * An empty list is a choice: the rule of the categories is off. A list of
+ * names that are not names is refused.
+ */
+export function requiredCategoriesOfAnswer(value: unknown): RequiredCategoriesAnswer {
+  if (!Array.isArray(value)) {
+    return {
+      ok: false,
+      reason: "The categories of the tests have to be a list of names like unit, e2e, integration or system.",
+    }
+  }
+  const parsed = parseRequiredTestCategories(value)
+  if (!parsed || (parsed.length === 0 && value.length > 0)) {
+    return {
+      ok: false,
+      reason: "The categories of the tests have to be names like unit, e2e, integration or system.",
+    }
+  }
+  return { ok: true, value: parsed }
+}
+
 /** Merge the project file over the global file, field by field. */
 export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
   if (!override || typeof override !== "object") return base
   const over = asRecord(override)
   const test = asRecord(over.test)
   const categories = parseTestCategories(test.categories)
+  // The setup of the machine holds the categories that every project has.
+  // The value of the outside is checked before it is used.
+  const setup = { ...asRecord(over.setup) }
+  const required = parseRequiredTestCategories(setup.requiredTestCategories)
+  const empty = Array.isArray(setup.requiredTestCategories) && setup.requiredTestCategories.length === 0
+  if (required && (required.length > 0 || empty)) {
+    setup.requiredTestCategories = required
+  } else {
+    delete setup.requiredTestCategories
+  }
   const out: FlowConfig = {
     ...base,
     test: {
@@ -120,7 +213,7 @@ export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
     sessions: { ...base.sessions, ...asRecord(over.sessions) } as FlowConfig["sessions"],
     progressUpdates: (over.progressUpdates as FlowConfig["progressUpdates"]) ?? base.progressUpdates,
     preview: { ...base.preview, ...asRecord(over.preview) } as FlowConfig["preview"],
-    setup: { ...base.setup, ...asRecord(over.setup) } as FlowConfig["setup"],
+    setup: { ...base.setup, ...setup } as FlowConfig["setup"],
   }
   return out
 }

@@ -17,11 +17,13 @@ npm run typecheck     # the type check (tsc --noEmit)
 
 ```text
 index.ts      the tools: flow_init, flow_start, flow_status, flow_cancel,
-              flow_setup, flow_preview, flow_github
+              flow_setup, flow_preview, flow_github, flow_prepare
 flow.ts       the state machine of the pipeline
 config.ts     the three levels of the configuration, the detection, the helpers
+policy.ts     the policy of the categories of the tests
 runner.ts     git and the commands
 protocol.ts   the prompts of the workers and the markers
+prepare.ts    the migration of a project that is not tailored to the plugin
 scaffold.ts   what a new project gets
 setup.ts      the setup of the machine: the questions, the merge, Docker
 ca.ts         the certificate authority of the machine and the trust store

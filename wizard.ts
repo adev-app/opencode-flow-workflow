@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs"
 import { createInterface, type Interface } from "node:readline"
 import { Writable } from "node:stream"
-import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, readJsonFile } from "./config.ts"
+import { FLOW_STATE_DIR, GLOBAL_CONFIG_PATH, asRecord, DEFAULT_REQUIRED_TEST_CATEGORIES, parseRequiredTestCategories, readJsonFile } from "./config.ts"
 import {
   checkGithubToken,
   ghHostsPath,
@@ -54,6 +54,71 @@ import {
   webUiHostOf,
   webServerAnswers,
 } from "./webui.ts"
+
+/**
+ * The question of the categories of the tests that the machine requires.
+ *
+ * The categories are a rule of the machine: every project of the machine is
+ * tested in them.
+ */
+export const REQUIRED_TEST_CATEGORIES_QUESTION =
+  "The categories of the tests that every project of the machine has (an empty answer keeps them)"
+
+/**
+ * The categories of the tests, from the answer of the human.
+ *
+ * The names are separated by commas. A name that is not a name is not
+ * accepted, and the question is asked again with the reason.
+ */
+export function validateTestCategories(input: string): Validation<string[]> {
+  const names = input
+    .split(",")
+    .map((name) => name.trim().toLowerCase())
+    .filter((name) => name.length > 0)
+  if (names.length === 0) {
+    return {
+      ok: false,
+      reason: "The answer needs at least one category, for example unit, e2e.",
+    }
+  }
+  const parsed = parseRequiredTestCategories(names)
+  if (!parsed || parsed.length !== names.length) {
+    return {
+      ok: false,
+      reason:
+        "A category may only hold letters, digits and hyphens, for example unit, e2e, integration or system.",
+    }
+  }
+  return { ok: true, value: parsed }
+}
+
+/**
+ * Ask for the categories of the tests that the machine requires.
+ *
+ * An empty answer keeps the categories that are there, and nothing is
+ * written. An answer that is not accepted is asked again with the reason.
+ */
+export async function askTestCategories(
+  reader: Reader,
+  output: NodeJS.WritableStream,
+  current: string[] | undefined,
+): Promise<string[] | undefined> {
+  const hint = current && current.length > 0 ? ` [${current.join(", ")}]` : ""
+  for (;;) {
+    output.write(`${REQUIRED_TEST_CATEGORIES_QUESTION}${hint}: `)
+    const answer = (await reader.next()).trim()
+    if (!answer) {
+      output.write("\n")
+      return undefined
+    }
+    const result = validateTestCategories(answer)
+    if (result.ok) {
+      output.write("\n")
+      return result.value
+    }
+    output.write(`\n${result.reason}\n`)
+  }
+}
 
 /**
  * The guided setup of the machine.
@@ -496,6 +561,15 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
       answers.proxyPassword = passwordResult.value
     }
 
+    // The categories of the tests that the machine requires. They are a rule
+    // of the machine, and the human may change them.
+    const categories = await askTestCategories(
+      reader,
+      output,
+      setup.requiredTestCategories ?? [...DEFAULT_REQUIRED_TEST_CATEGORIES],
+    )
+    if (categories) answers.requiredTestCategories = categories
+
     // The web UI of OpenCode. It is a service of the machine and not a
     // preview: no container, no image and no build. The wizard asks about it
     // only when there is one.
@@ -629,6 +703,9 @@ export async function runWizard(options: WizardOptions = {}): Promise<SetupRepor
     output.write(`  http port:     ${answers.httpPort ?? setup.httpPort ?? 80}\n`)
     output.write(
       `  password:      ${answers.proxyPassword ? "yes" : setup.proxyPassword ? "yes (unchanged)" : "no"}\n`,
+    )
+    output.write(
+      `  test categories: ${(answers.requiredTestCategories ?? setup.requiredTestCategories ?? [...DEFAULT_REQUIRED_TEST_CATEGORIES]).join(", ")}\n`,
     )
     const webUiState = serveWebUi
       ? (answers.webUiHost ?? setup.webUiHost ?? webUiHost)

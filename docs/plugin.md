@@ -42,9 +42,10 @@ Every round keeps the context of its session. A new task gets new sessions.
 | `flow_start` | the orchestrator | Starts a task: worktree, implementer, tests, checks, reviewer, merge |
 | `flow_status` | the orchestrator | Shows the state of the flows, with the history |
 | `flow_cancel` | the orchestrator | Stops a running flow, the worktree and the branch stay |
-| `flow_setup` | the orchestrator | Sets the machine up: the domain, the DNS server, the folder of the projects, the certificate authority, the trust store, Docker, the web UI of OpenCode |
+| `flow_setup` | the orchestrator | Sets the machine up: the domain, the DNS server, the folder of the projects, the certificate authority, the trust store, Docker, the web UI of OpenCode, the categories of the tests |
 | `flow_preview` | the orchestrator | Shows the routes of the previews, registers a preview server, removes a route |
 | `flow_github` | the orchestrator | Works with GitHub: the state of the token and of the remote, a clone, a new repository, a push, a sync |
+| `flow_prepare` | the orchestrator | Brings a project that is not tailored to the plugin to its shape: the categories of the tests, the checks, the preview |
 
 `flow_start` calls the scaffolding itself when the project has no
 `.opencode/flow.json`, so a new project needs no manual work. The scaffolding
@@ -94,19 +95,31 @@ configuration of the machine, and the route is gone.
 
 The conventions and the `AGENTS.md` name the variables of the preview
 (`FLOW_DEV_URL`, `FLOW_DEV_HOST`, `FLOW_PROXY_CA`, `NODE_EXTRA_CA_CERTS`,
-`SSL_CERT_FILE`, `CURL_CA_BUNDLE`) and say that the e2e tests of the project
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE`), the categories of the tests of the
+project, and say that the e2e tests of the project
 run against `FLOW_DEV_URL`.
 
 ## The markers
 
 The pipeline counts a turn as finished only when the worker wrote its marker.
-Without the marker the turn is repeated once, then the flow escalates.
+Without the marker the turn is repeated once, and the question names every
+marker that the worker may end its answer with; when it still wrote none, the
+flow escalates.
 
 | Worker | Marker |
 | --- | --- |
 | implementer | `<!--FLOW:IMPLEMENTATION_REPORT-->` |
 | reviewer, approved | `<!--FLOW:VERDICT:APPROVED-->` |
 | reviewer, changes | `<!--FLOW:VERDICT:CHANGES_REQUESTED-->` |
+
+The reviewer has two verdicts, and the pipeline reads both of them:
+
+- `<!--FLOW:VERDICT:APPROVED-->` approves the change and the merge proceeds.
+- `<!--FLOW:VERDICT:CHANGES_REQUESTED-->` requests changes: the findings of
+  the reviewer, as they are, go back to the implementer as the prompt of a
+  fix round, and the reviewer reviews the answer in the same session. The
+  loop ends when the reviewer approves or when the limit of the review rounds
+  is reached.
 
 ## The configuration
 
@@ -168,7 +181,8 @@ the defaults of the code.
     "webUiPort": 9999,
     "dockerNetwork": "flow-preview",
     "githubAccount": "my-user",
-    "githubOrganization": null
+    "githubOrganization": null,
+    "requiredTestCategories": ["unit", "e2e", "integration", "system"]
   }
 }
 ```
@@ -203,6 +217,180 @@ the defaults of the code.
 - `setup` holds the settings of the machine. They belong to the machine file,
   never to the file of a project. The keys are described below.
 
+## The policy of the categories of the tests
+
+The categories of the tests are a rule of the machine and not a wish of a
+project. The configuration of the machine holds them in
+`setup.requiredTestCategories`:
+
+```jsonc
+// ~/.config/opencode/flow.json
+"setup": {
+  "requiredTestCategories": ["unit", "e2e", "integration", "system"]
+}
+```
+
+- The four categories are the default. A machine that holds an empty list
+  requires nothing, and the rule of the categories is off.
+- The wizard asks for the categories, shows the ones that are there and lets
+  the human change them. The tool `flow_setup` takes them as well.
+- The names are checked before they are used: a name holds letters, digits
+  and hyphens, and it appears once.
+- The project file wins over the machine file, like every other key of the
+  configuration.
+
+### The criterion of the categories
+
+A machine that requires at least one category appends the criterion of the
+categories to the spec of the task:
+
+```text
+The tests of every category that the machine requires (unit, e2e, integration, system) exist, run against the preview of the worktree (the local domain of the machine, the URL in FLOW_DEV_URL) and are meaningful: they check the behaviour of the project, they are not empty, they are not skipped silently and they do not only check that the process starts. The categories that the project does not have yet (integration, system) are built.
+```
+
+- The criterion is built from the categories that the machine requires, not
+  from the ones the project happens to have: a required category that the
+  project does not have yet is named in the criterion and on the checklist of
+  the reviewer, and the reviewer rejects the task when it is still missing.
+- The criterion is appended once, and a task that comes back from the reviewer
+  keeps it.
+- It stands in the prompt of the implementer and on the checklist of the
+  reviewer, because it is a part of the acceptance criteria of the spec.
+- It blocks the merge: the reviewer names every category with its result, and
+  a category that the reviewer rejects goes back to the implementer, even when
+  the reviewer approves the change in the end.
+- An empty list of required categories switches the rule off: no criterion,
+  no verdict per category and no block.
+
+The reviewer writes one line for every category:
+
+```text
+- `unit`: accepted
+- `e2e`: rejected — the suite starts its own server instead of using the preview
+```
+
+The pipeline reads those lines. The summary of the flow names every category
+with its result, the categories that the machine requires and that the project
+does not have, and the ones that the reviewer accepted:
+
+```text
+Tests: unit: passed, e2e: passed
+Test categories: unit, e2e
+Required test categories: unit, e2e, integration, system
+Required categories that are missing: integration, system
+Categories the reviewer accepted: unit, e2e
+```
+
+### The rules of the agents
+
+The three roles carry the rule of the categories, in the words of the global
+agents:
+
+| Agent | The rule |
+| --- | --- |
+| `orchestrator` | The categories of the tests are a part of the spec. A change whose categories do not run against the preview is not accepted |
+| `implementer` | The tests run against the preview of the worktree, the URL of the local domain in `FLOW_DEV_URL`, and not against a server that the project brings itself. A category that is missing is built, with a test that checks the behaviour of the project. When that is impossible, the report says so with the reason |
+| `reviewer` | Every required category has to exist, has to run against the preview, and its test has to check the behaviour of the project: it is not empty, it is not skipped silently, and it does not only check that the process starts. Every category is named with its result |
+
+## The migration of a project
+
+A project that comes from outside has no `.opencode/flow.json`, and its tests
+do not know the preview of the worktree. The tool `flow_prepare` brings it to
+that shape in one guided step.
+
+| Call | What it does |
+| --- | --- |
+| `flow_prepare` | reads the project and reports what it would do. Nothing is written |
+| `flow_prepare` with `confirm: true` | writes the configuration of the project and the rules of the preview |
+
+### What it reads
+
+| What | Where it comes from |
+| --- | --- |
+| The package manager | the lockfile of the project |
+| The scripts | `package.json` |
+| The folders of the tests | `test`, `tests`, `spec`, `__tests__`, `e2e`, `integration`, `system` and their subfolders |
+| The frameworks | the dependencies of the project: playwright, cypress, vitest, jest, mocha, ava, supertest, testcontainers, testing-library, pytest |
+| The Dockerfile | `Dockerfile` of the project |
+| The compose file | `docker-compose.yml`, `docker-compose.yaml`, `compose.yml` or `compose.yaml` |
+
+### The test landscape
+
+The categories come from the scripts of the project, from the folders of its
+tests and from the configuration files of its frameworks:
+
+| Category | How it is found |
+| --- | --- |
+| `unit` | the script `test:unit`, the script `test`, a folder that names it (`unit/`, `test/unit/`, `tests/unit/`, `__tests__/`, `src/__tests__/`), or a generic folder (`test/`, `tests/`, `spec/`) together with a configuration file of a unit framework (`vitest.config.*`, `jest.config.*`) |
+| `e2e` | the script `test:e2e`, a folder of its own (`e2e/`, `test/e2e/`, `tests/e2e/`, `playwright/`, `cypress/e2e/`), or a configuration file of its own (`playwright.config.*`, `cypress.config.*`), even when the suite lives in `tests/` and the project names no script for it |
+| `integration` | the script `test:integration`, or a folder `integration/` |
+| `system` | the script `test:system`, or a folder `system/` |
+
+A generic folder alone does not say that the project has unit tests: a
+project with a `tests/` folder and a playwright configuration holds an e2e
+suite, not unit tests, unless a unit configuration file names it as well. A
+project with a playwright configuration and an `e2e` folder has the category
+`e2e`, even when it names no script for it. The command of such a category
+comes from its framework (`npx playwright test`), and a category without a
+framework has no command: the tool says that the project needs a script for
+it.
+
+The e2e report of the migration is decided by the presence of a configuration
+file of an e2e suite and not only by the category: a project whose suite
+lives in `tests/` with a playwright configuration is reported with the file
+and the line that decide it, and with what the implementer has to change.
+
+### The upgrade of an old configuration
+
+The tool writes the configuration of the flow field by field:
+
+- a value that the human has set is never overwritten
+- a key that the plugin does not know stays untouched
+- every change is reported as a difference that can be read
+
+```text
+test.categories: (not there) → unit: "npm test", e2e: "npx playwright test"
+test.timeoutMs: (not there) → 600000
+preview.stack: (not there) → "next"
+```
+
+The values of the human are named too, so that the report says what stayed as
+it is:
+
+```text
+The values that stay as they are:
+  test.command
+```
+
+### The e2e suite and the preview
+
+The tool reports whether the e2e suite of the project runs against the
+preview of the worktree. A suite that brings its own server and its own base
+URL is named with the file and the line that decide it, and with what the
+implementer has to change:
+
+```text
+The e2e suite of the project does not run against the preview of the worktree.
+  playwright.config.ts:5 decides it: baseURL: "http://localhost:3000"
+  The suite starts a server of its own, so it never reaches the preview of the worktree.
+  The suite has its own base URL: http://localhost:3000
+  What the implementer has to change: the base URL of the suite has to be `process.env.FLOW_DEV_URL` and not `http://localhost:3000`, and the `webServer` block has to go, so that the suite runs against the preview of the worktree.
+```
+
+A suite that takes its base URL from `FLOW_DEV_URL` and that starts no server
+of its own runs against the preview, and the tool says so.
+
+### The rules of the preview
+
+The rules of the preview go into `.opencode/skills/preview/SKILL.md`, a file
+of their own. The `AGENTS.md` of the project and its conventions are never
+touched.
+
+The file names the categories of the project, the variables of the tests
+(`FLOW_DEV_URL`, `FLOW_DEV_HOST`, `FLOW_PROXY_CA`, `NODE_EXTRA_CA_CERTS`,
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE`) and the place where the e2e suite of the
+project decides to bring its own server.
+
 ## The setup of the machine
 
 The machine needs three settings before a flow can run: the local domain,
@@ -221,12 +409,15 @@ question and not an error: the machine keeps working with what it has.
 
 The wizard asks exactly for the domain, the DNS server and the folder of the
 projects, and optionally for the HTTPS and HTTP ports and for the password of
-the proxy. It asks for the token of GitHub with a hidden input and for the
+the proxy. It asks for the categories of the tests that every project of the
+machine has, and it shows the ones that are there so that the human can
+change them. It asks for the token of GitHub with a hidden input and for the
 organization of GitHub, which is optional. It asks about the web UI of
 OpenCode only when there is one. Every answer is checked before it is used:
 the domain has at least two parts of letters, digits and hyphens, the DNS
-server is an IPv4 or an IPv6 address, and the folder is an absolute path
-that can be written to. An answer that is not accepted is asked again with
+server is an IPv4 or an IPv6 address, the folder is an absolute path
+that can be written to, and a category of the tests is a name of letters,
+digits and hyphens. An answer that is not accepted is asked again with
 the reason.
 
 The wizard never changes a setting of the machine without a confirmation, and
@@ -334,6 +525,7 @@ touch stays as it is.
 | `dockerNetwork` | The Docker network of the previews | `flow-preview` |
 | `githubAccount` | The account of GitHub that the token of the machine belongs to | the login that the API of GitHub answers with |
 | `githubOrganization` | The organization of GitHub that the token of the machine belongs to | none, the token belongs to the account of the person |
+| `requiredTestCategories` | The categories of the tests that every project of the machine has | `unit`, `e2e`, `integration`, `system` |
 
 ### The rules of the merge
 
@@ -630,7 +822,8 @@ without a warning.
 Every category of the tests runs, in the order of the configuration, and
 every category blocks the flow. The report of the flow names every category
 with its result, and the fix loop gets the output of the category that
-failed.
+failed. The criterion of the categories is in the spec of the task, and a
+category that the reviewer rejects is not merged.
 
 The implementer and the reviewer get the URL of the preview in their prompt,
 so that the reviewer can look at the change in the browser.
