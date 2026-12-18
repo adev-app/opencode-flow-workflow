@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -7,7 +7,14 @@ import { FLOW_STATE_DIR, asRecord, loadMachineSetup, packageManagerOf, readJsonF
 import { findRoute, loadRoutes, removeRoute, routesPath, saveRoutes, upsertRoute } from "./routes.ts"
 import { runShell, shellQuote, type CommandRunner } from "./runner.ts"
 import { CA_DIR, devDomainOf } from "./setup.ts"
-import type { PreviewConfig, RouteKind, SetupConfig, CommandResult } from "./types.ts"
+import type {
+  PreviewConfig,
+  PreviewEnvSource,
+  PreviewEnvVar,
+  RouteKind,
+  SetupConfig,
+  CommandResult,
+} from "./types.ts"
 
 /**
  * The runtime of the previews.
@@ -803,6 +810,12 @@ export type PreviewResult = {
   reason?: string
   /** The output of the container, when the preview did not become ready. */
   output?: string
+  /** The variables of the preview, without their values. */
+  env?: PreviewEnvVar[]
+  /** The variables whose value the environment of the machine does not have. */
+  missingEnv?: string[]
+  /** What could not be used, in words for the human. */
+  envProblems?: string[]
 }
 
 /**
@@ -829,6 +842,8 @@ export type PreviewContext = {
   stateDir: string
   /** The certificate of the machine. */
   caPath: string
+  /** The variables of the preview, without their values. */
+  env: PreviewEnvVar[]
 }
 
 /**
@@ -857,15 +872,17 @@ export function previewContextFor(options: {
   const project = projectNameOf(options.projectDir)
   const devDomain = devDomainOf(setup.domain, setup.devDomain)
   const host = `${project}.${devDomain}`
+  const override = options.override ?? {}
   return {
     project,
     domain: setup.domain,
     devDomain,
     host,
     url: `https://${host}/`,
-    override: options.override ?? {},
+    override,
     stateDir,
     caPath: join(stateDir, CA_DIR, "ca.crt"),
+    env: previewEnvVariables(override.env),
   }
 }
 
@@ -885,6 +902,177 @@ export function previewEnv(preview: PreviewContext | undefined): Record<string, 
     NODE_EXTRA_CA_CERTS: certificate,
     SSL_CERT_FILE: certificate,
     CURL_CA_BUNDLE: certificate,
+  }
+}
+
+// ------------------------------------------------- the environment of a preview
+
+/** The name of a variable of the environment. */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/** A reference to a variable of the environment of the machine. */
+const MACHINE_REFERENCE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/
+
+/** One variable of the preview, as the configuration of the project names it. */
+type ParsedEnvVar = {
+  /** The name of the variable. */
+  name: string
+  /** Where the value of the variable comes from. */
+  source: PreviewEnvSource
+  /** The value of the variable, when it comes from the configuration. */
+  value?: string
+  /** The name of the variable of the machine, when the value comes from it. */
+  reference?: string
+}
+
+/**
+ * The variables of a preview, as the configuration of the project names them.
+ *
+ * A value is a literal of the configuration of the project, or the name of a
+ * variable of the environment of the machine in the form `${NAME}`. A name
+ * that is not the name of a variable cannot be one, and a value with a line
+ * break in it cannot be written into the file of the variables.
+ */
+function parsePreviewEnv(env: Record<string, string> | undefined): {
+  variables: ParsedEnvVar[]
+  problems: string[]
+} {
+  const variables: ParsedEnvVar[] = []
+  const problems: string[] = []
+  for (const [name, raw] of Object.entries(env ?? {})) {
+    if (!ENV_NAME.test(name)) {
+      problems.push(`The name ${name} is not the name of a variable of the environment.`)
+      continue
+    }
+    if (/[\r\n]/.test(raw)) {
+      problems.push(
+        `The value of ${name} has a line break in it, so it cannot reach the container of the preview.`,
+      )
+      continue
+    }
+    const reference = MACHINE_REFERENCE.exec(raw)?.[1]
+    if (reference) {
+      variables.push({ name, source: "machine", reference })
+      continue
+    }
+    variables.push({ name, source: "project", value: raw })
+  }
+  return { variables, problems }
+}
+
+/**
+ * The variables of a preview, without their values.
+ *
+ * The prompt of the workers and the report of the flow name the variables of
+ * a preview, and never their values: a value of the machine is a secret.
+ */
+export function previewEnvVariables(env: Record<string, string> | undefined): PreviewEnvVar[] {
+  return parsePreviewEnv(env).variables.map((variable) => ({
+    name: variable.name,
+    source: variable.source,
+  }))
+}
+
+/** The environment of a preview: the values and where they come from. */
+export type PreviewEnv = {
+  /** The values that go into the container of the preview. */
+  values: Record<string, string>
+  /** The variables of the preview, without their values. */
+  variables: PreviewEnvVar[]
+  /** The variables whose value the environment of the machine does not have. */
+  missing: string[]
+  /** What could not be used, in words for the human. */
+  problems: string[]
+}
+
+/**
+ * The environment of a preview.
+ *
+ * The values come from the configuration of the project or from the
+ * environment of the machine. A variable of the machine that is not there
+ * does not reach the container, and it is named: the preview would run
+ * without it.
+ */
+export function resolvePreviewEnv(
+  env: Record<string, string> | undefined,
+  machineEnv: NodeJS.ProcessEnv = process.env,
+): PreviewEnv {
+  const parsed = parsePreviewEnv(env)
+  const values: Record<string, string> = {}
+  const missing: string[] = []
+  for (const variable of parsed.variables) {
+    if (variable.source === "machine") {
+      const value = variable.reference ? machineEnv[variable.reference] : undefined
+      if (value === undefined) {
+        missing.push(variable.name)
+        parsed.problems.push(
+          `The environment of the machine has no ${variable.reference}, so the preview gets no ${variable.name}.`,
+        )
+        continue
+      }
+      values[variable.name] = value
+      continue
+    }
+    if (variable.value === undefined) continue
+    values[variable.name] = variable.value
+  }
+  return { values, variables: previewEnvVariables(env), missing, problems: parsed.problems }
+}
+
+/**
+ * The variables of a preview, in words for the human.
+ *
+ * Only the names and the place of the values are named: a value of the
+ * machine is a secret, and it never enters a report, a log or a prompt.
+ */
+export function describePreviewEnv(variables: PreviewEnvVar[]): string {
+  if (variables.length === 0) return ""
+  return variables
+    .map((variable) =>
+      variable.source === "machine"
+        ? `- \`${variable.name}\` — the value comes from the environment of the machine`
+        : `- \`${variable.name}\` — the value comes from the configuration of the project`,
+    )
+    .join("\n")
+}
+
+/** The file of the variables of a preview, in the state directory. */
+export function previewEnvFilePath(stateDir: string, project: string, kind: RouteKind): string {
+  return join(previewRecordsDir(stateDir), `${project}-${kind}.env`)
+}
+
+/**
+ * Write the variables of a preview into a file of the state directory.
+ *
+ * The file holds the values of the variables, and they may be secrets: it
+ * lives outside of every repository, only the machine can read it, and it
+ * goes away with the container that was made of it. The values never come
+ * into a command line, where every process of the machine could read them.
+ */
+export function writePreviewEnvFile(
+  stateDir: string,
+  project: string,
+  kind: RouteKind,
+  values: Record<string, string>,
+): string | undefined {
+  const names = Object.keys(values)
+  if (names.length === 0) return undefined
+  const folder = previewRecordsDir(stateDir)
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  const path = previewEnvFilePath(stateDir, project, kind)
+  const content = names.map((name) => `${name}=${values[name]}`).join("\n") + "\n"
+  writeFileSync(path, content, { mode: 0o600 })
+  chmodSync(path, 0o600)
+  return path
+}
+
+/** Forget the file of the variables of a preview. */
+export function removePreviewEnvFile(path: string | undefined): void {
+  if (!path) return
+  try {
+    rmSync(path, { force: true })
+  } catch {
+    // The file is gone or was never there.
   }
 }
 
@@ -922,10 +1110,20 @@ export async function startPreview(options: {
   port?: number
   /** The milliseconds the build may take. */
   buildTimeoutMs?: number
+  /** The environment of the machine. The values of the variables come from it. */
+  machineEnv?: NodeJS.ProcessEnv
 }): Promise<PreviewResult> {
   const runner = options.runner ?? runShell
   const stateDir = options.stateDir ?? FLOW_STATE_DIR
   const { project, kind } = options
+  // The environment of the preview. The values of the machine are secrets:
+  // they reach the container of the preview, and nowhere else.
+  const env = resolvePreviewEnv(options.override?.env, options.machineEnv)
+  const envReport = {
+    env: env.variables,
+    ...(env.missing.length > 0 ? { missingEnv: env.missing } : {}),
+    ...(env.problems.length > 0 ? { envProblems: env.problems } : {}),
+  }
   // A project without a web app has nothing to serve. The plugin builds
   // neither an image nor a container for it, and it says so in words.
   if (!hasWebApp(options.projectDir, options.override)) {
@@ -933,6 +1131,7 @@ export async function startPreview(options: {
       ok: false,
       reason:
         "This project has no web app: it has no build script, no start script and no output folder. It gets no preview.",
+      ...envReport,
     }
   }
   const stack = stackWithOverride(detectStack(options.projectDir), options.override)
@@ -945,7 +1144,7 @@ export async function startPreview(options: {
     options.port ?? (await findFreePort(preferredPortOf(project, kind), options.taken ?? new Set<number>()))
   const context = await prepareContext(options.projectDir, project, stack)
   if (!context.ok) {
-    return { ok: false, reason: context.reason }
+    return { ok: false, reason: context.reason, ...envReport }
   }
 
   const build = await runner(
@@ -958,6 +1157,7 @@ export async function startPreview(options: {
       ok: false,
       reason: `The image of the preview could not be built.`,
       output: build.output,
+      ...envReport,
     }
   }
 
@@ -979,6 +1179,11 @@ export async function startPreview(options: {
     })
   }
 
+  // The variables of the preview go into a file of the state directory: the
+  // values never come into a command line, where every process of the machine
+  // could read them.
+  const envFile = writePreviewEnvFile(stateDir, project, kind, env.values)
+
   try {
     const created = await runner(
       [
@@ -987,6 +1192,7 @@ export async function startPreview(options: {
         `--publish 127.0.0.1:${port}:${stack.port}`,
         `--env PORT=${stack.port}`,
         "--env HOST=0.0.0.0",
+        ...(envFile ? [`--env-file ${shellQuote(envFile)}`] : []),
         shellQuote(image),
       ].join(" "),
       { timeoutMs: 120_000 },
@@ -997,6 +1203,7 @@ export async function startPreview(options: {
         ok: false,
         reason: "The container of the preview could not be created.",
         output: created.output,
+        ...envReport,
       }
     }
 
@@ -1008,6 +1215,7 @@ export async function startPreview(options: {
         ok: false,
         reason: "The container of the preview did not start.",
         output: [started.output, output].filter((line) => line.length > 0).join("\n"),
+        ...envReport,
       }
     }
     removeContext(context)
@@ -1028,6 +1236,7 @@ export async function startPreview(options: {
                 .filter((line) => line.length > 0)
                 .join(" "),
         output,
+        ...envReport,
       }
     }
 
@@ -1048,8 +1257,12 @@ export async function startPreview(options: {
       url: `https://${host}/`,
       port,
       container,
+      ...envReport,
     }
   } finally {
+    // The file of the variables goes away with the container that was made of
+    // it: the values of the machine do not stay on the machine.
+    removePreviewEnvFile(envFile)
     // The previews that no preview uses any more go away with the build that
     // found them: a build that failed and a preview that never became ready
     // leave images behind, and the disk of the machine does not fill up over

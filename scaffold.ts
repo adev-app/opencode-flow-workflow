@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { asRecord } from "./config.ts"
 import { detectStack, isFrameworkStack, type PreviewStackId } from "./preview.ts"
 import type { TestCommand } from "./types.ts"
 
@@ -164,6 +165,22 @@ function boundariesBlock(info: ProjectInfo): string {
   return lines.join("\n")
 }
 
+/**
+ * The variables of the preview of a project, in the words of the conventions.
+ *
+ * The names come from the configuration of the project, and only the names:
+ * a value of the machine is a secret.
+ */
+function previewEnvBlock(dir: string): string {
+  const file = asRecord(readJson(join(dir, ".opencode", "flow.json")))
+  const env = asRecord(asRecord(file.preview).env)
+  const names = Object.keys(env).filter((name) => typeof env[name] === "string")
+  if (names.length === 0) {
+    return "This project has no variable for the preview yet. They live in `preview.env` of `.opencode/flow.json`."
+  }
+  return names.map((name) => `- \`${name}\``).join("\n")
+}
+
 function stackBlock(info: ProjectInfo): string {
   const parts: string[] = []
   if (info.typescript) parts.push("TypeScript")
@@ -230,6 +247,8 @@ The pipeline builds this project in a container and serves it under its own host
 - \`NODE_EXTRA_CA_CERTS\`, \`SSL_CERT_FILE\`, \`CURL_CA_BUNDLE\` — the certificate of the machine
 
 The e2e, unit, integration and system tests of this project run against the preview: they use \`FLOW_DEV_URL\` and they trust the certificate of the machine. A test that starts a server of its own does not test the preview.
+
+The container of the preview runs with the variables of \`preview.env\` in \`.opencode/flow.json\`. The conventions of this project name them.
 
 A category that the machine requires and that this project does not have is built, with a test that checks the behaviour of the project. When that is not possible, the report says so with the reason.`
 }
@@ -308,6 +327,7 @@ export function scaffoldProject(dir: string, options: { force?: boolean } = {}):
         COMMANDS: commandsBlock(info),
         CATEGORIES: categoriesBlock(info),
         DESIGN: designBlock(info),
+        PREVIEW_ENV: previewEnvBlock(dir),
       }),
     )
     created.push(".opencode/skills/project-conventions/SKILL.md")

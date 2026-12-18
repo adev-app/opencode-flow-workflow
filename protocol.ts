@@ -1,3 +1,4 @@
+import { describePreviewEnv } from "./preview.ts"
 import { missingCategories } from "./policy.ts"
 import type { CheckOutcome, FlowRecord, PreviewInfo, TestCommand, TestOutcome } from "./types.ts"
 
@@ -45,9 +46,24 @@ function list(items: string[] | undefined, empty: string): string {
  *
  * The variables are the ones the test command of the project runs with, so
  * that the e2e tests reach the preview and trust its certificate.
+ *
+ * The variables of the container of the preview are named too, and never
+ * their values: a value of the machine is a secret.
  */
 export function previewBlock(preview: PreviewInfo | undefined): string {
   if (!preview) return ""
+  const variables = preview.env ?? []
+  const envBlock =
+    variables.length === 0
+      ? ""
+      : [
+          "",
+          "The container of the preview runs with these variables:",
+          "",
+          describePreviewEnv(variables),
+          "",
+          "The values never enter a report, a log or a prompt: only their names do.",
+        ].join("\n")
   return `## The preview of this project
 
 The pipeline builds the worktree in a container and serves it. The preview
@@ -62,7 +78,7 @@ The test command of the project runs with these variables in the environment:
 
 The e2e, unit, integration and system tests of the project run against the
 preview: they use \`FLOW_DEV_URL\` and they trust the certificate of the
-machine.`
+machine.${envBlock}`
 }
 
 /**

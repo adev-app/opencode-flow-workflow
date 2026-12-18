@@ -184,6 +184,11 @@ export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
   const over = asRecord(override)
   const test = asRecord(over.test)
   const categories = parseTestCategories(test.categories)
+  // The variables of the preview come from the outside: only a string is a
+  // value of a variable.
+  const preview = asRecord(over.preview)
+  const previewEnv = asStringRecord(preview.env)
+  const hasPreviewEnv = Object.prototype.hasOwnProperty.call(preview, "env")
   // The setup of the machine holds the categories that every project has.
   // The value of the outside is checked before it is used.
   const setup = { ...asRecord(over.setup) }
@@ -212,7 +217,14 @@ export function mergeConfig(base: FlowConfig, override: unknown): FlowConfig {
     models: { ...base.models, ...asRecord(over.models) } as FlowConfig["models"],
     sessions: { ...base.sessions, ...asRecord(over.sessions) } as FlowConfig["sessions"],
     progressUpdates: (over.progressUpdates as FlowConfig["progressUpdates"]) ?? base.progressUpdates,
-    preview: { ...base.preview, ...asRecord(over.preview) } as FlowConfig["preview"],
+    preview: {
+      ...base.preview,
+      ...preview,
+      // The variables of the preview are merged field by field: a variable
+      // that the project names wins over the one of the machine, and a
+      // variable that the project says nothing about stays as it is.
+      ...(hasPreviewEnv ? { env: { ...base.preview.env, ...previewEnv } } : {}),
+    },
     setup: { ...base.setup, ...setup } as FlowConfig["setup"],
   }
   return out

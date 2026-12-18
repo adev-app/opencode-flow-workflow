@@ -130,7 +130,8 @@ The conventions and the `AGENTS.md` name the variables of the preview
 (`FLOW_DEV_URL`, `FLOW_DEV_HOST`, `FLOW_PROXY_CA`, `NODE_EXTRA_CA_CERTS`,
 `SSL_CERT_FILE`, `CURL_CA_BUNDLE`), the categories of the tests of the
 project, and say that the e2e tests of the project
-run against `FLOW_DEV_URL`.
+run against `FLOW_DEV_URL`. They name the variables of the container of the
+preview as well, the ones of `preview.env`.
 
 ## The markers
 
@@ -195,7 +196,11 @@ the defaults of the code.
     "startCommand": "npm run start",
     "port": 3000,
     "readyPath": "/",
-    "timeoutMs": 300000
+    "timeoutMs": 300000,
+    "env": {
+      "DATABASE_URL": "file:/app/prisma/dev.db",
+      "SESSION_SECRET": "${SESSION_SECRET}"
+    }
   },
   "setup": {
     "domain": "local.test",
@@ -871,8 +876,45 @@ Every key is optional, and the project wins over the detection.
 | `port` | The port the server of the container listens on | detected |
 | `readyPath` | The path that has to answer before the preview is registered | `/` |
 | `timeoutMs` | The milliseconds the preview may take to become ready | 300000 |
+| `env` | The variables of the preview. They reach the container | none |
 
-### The two hostnames
+### The environment of the preview
+
+`preview.env` gives the container of the preview its environment. Every
+project with a database, a secret or an address of its own needs it.
+
+```jsonc
+// .opencode/flow.json of the project
+"preview": {
+  "env": {
+    "DATABASE_URL": "file:/app/prisma/dev.db",
+    "SESSION_SECRET": "${SESSION_SECRET}"
+  }
+}
+```
+
+- A value is either a literal of the configuration of the project, or the name
+  of a variable of the environment of the machine in the form `${NAME}`. The
+  environment of the machine is the environment of the server of OpenCode.
+- The variables are merged field by field: a variable that the project names
+  wins over the one of the machine, and a variable that the project says
+  nothing about stays as it is.
+- The values reach the container of the preview and nowhere else. They go
+  into a file of the state directory of the machine, with the mode 0600, and
+  not into a command line, where every process of the machine could read
+  them. The file goes away with the container that was made of it.
+- A secret never enters a report, a log or a prompt. The names of the
+  variables do: the prompt of the workers and the report of the flow name
+  them, and the place their values come from.
+- A variable of the machine that is not there does not reach the container,
+  and the flow names it: the preview would run without it.
+- A name that is not the name of a variable, and a value with a line break in
+  it, are refused: they are named in the report of the flow.
+
+The variables of a project are named in the conventions of the project, and
+the scaffolding writes them there.
+
+## The two hostnames
 
 | Host | What it serves | When it lives |
 | --- | --- | --- |
