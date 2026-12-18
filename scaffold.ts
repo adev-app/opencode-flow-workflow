@@ -154,7 +154,8 @@ function categoriesBlock(info: ProjectInfo): string {
   return lines.join("\n")
 }
 
-function boundariesBlock(info: ProjectInfo): string {  const source = info.sourceFolder ?? "src"
+function boundariesBlock(info: ProjectInfo): string {
+  const source = info.sourceFolder ?? "src"
   const lines = [
     `- A feature is reached only through \`${source}/features/<feature>/index.ts\`. Deep imports into another feature are a lint error, not a style question.`,
     `- \`${source}/shared\` never imports from \`${source}/features\`.`,
