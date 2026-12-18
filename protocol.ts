@@ -168,7 +168,19 @@ ${list(spec.constraints, "- (none given)")}
 ${list(spec.outOfScope, "- (none given)")}
 
 ${spec.notes ? `## Notes from the orchestrator\n\n${spec.notes}\n` : ""}
-${previewBlock(preview) ? `${previewBlock(preview)}\n\n` : ""}${categories ? `${categories}\n\n` : ""}## How to work
+${previewBlock(preview) ? `${previewBlock(preview)}\n\n` : ""}${categories ? `${categories}\n\n` : ""}## The plugin is the norm
+
+The rules of the machine are the norm, and the project is adapted to them:
+
+- When a rule of the machine is not met by the project, you adapt the project:
+  its configuration, its code, its tests. A category of the tests that is
+  missing, a suite that does not run against the preview and a build that does
+  not fit the preview runtime are all work on the project.
+- A change to the plugin is not part of the task. The plugin is the norm, and
+  a change to it is a task of its own: when a rule of the machine cannot be
+  met by the project, the report names that task and what it would change.
+
+## How to work
 
 1. Read the code around the area you have to change, and the project's own instructions.
 2. Load the standards skills that apply to your change with the \`skill\` tool before you write code: \`secure-coding\`, \`ux-heuristics\`, \`accessibility\`, \`react-standards\`, \`shadcn-conventions\`.
@@ -242,6 +254,8 @@ The project has these categories: ${present.length === 0 ? "none" : present.join
 The categories that the project does not have yet: ${missing.length === 0 ? "none" : missing.join(", ")}.
 
 Every required category has to exist, has to run against the preview of the worktree, and its test has to check the behaviour of the project. A test that is empty, that is skipped silently or that only checks that the process starts does not count.
+
+A project that does not meet this is a project that has to be adapted: the finding names the project and the place in the project where the rule of the machine is not met.
 
 Name every required category with its result, one line for each, in this form:
 
@@ -322,6 +336,15 @@ ${checkLines}
 # The categories of the tests
 
 ${categoriesBlock(data.requiredCategories ?? [], data.categories ?? [])}
+
+# The rules of the machine
+
+The rules of the machine are the norm, and the project is adapted to them:
+
+- A finding about a rule of the machine names the project and the place in the
+  project where the rule is not met: a file and a line of the project.
+- You never ask for a change to the plugin for a rule that the machine sets.
+  The plugin is the norm, and a change to it is a task of its own.
 
 # The diff
 

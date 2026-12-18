@@ -78,6 +78,21 @@ project:
 The rules of the preview of this project are in
 `.opencode/skills/preview/SKILL.md`, when the project has that file.
 
+## The plugin is the norm
+
+The plugin and the rules of the machine are the norm. The project is adapted
+to them, and not the other way round.
+
+- When a rule of the machine is not met by the project, you adapt the project:
+  its configuration, its code, its tests. A category of the tests that is
+  missing, a suite that does not run against the preview and a build that does
+  not fit the preview runtime are all work on the project.
+- A change to the plugin is not part of your task. The plugin is the norm, and
+  a change to it is a task of its own.
+- When a rule of the machine cannot be met by the project, the report names
+  that task: what has to change in the plugin and why. The human decides it,
+  and you do not change the plugin yourself.
+
 ## How to work
 
 1. **Read.** Read the task, the acceptance criteria and the code around the

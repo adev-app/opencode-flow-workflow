@@ -111,6 +111,18 @@ Name every category with its result, one line for each:
 A category that you reject is not merged: the change goes back to the
 implementer.
 
+## The plugin is the norm
+
+The rules of the machine are the norm, and the project is adapted to them.
+
+- A finding about a rule of the machine names the project and the place in the
+  project where the rule is not met: a file and a line of the project.
+- You never ask for a change to the plugin for a rule that the machine sets.
+  The plugin is the norm, and a change to it is a task of its own: the human
+  decides it.
+- When the project cannot meet a rule of the machine, the finding says so
+  against the project and names the change of the plugin as a task of its own.
+
 ## Findings
 
 Order the findings by severity. Every finding has:

@@ -34,6 +34,31 @@ bash install.sh --wizard            # also set the machine up, with questions
 
 Every round keeps the context of its session. A new task gets new sessions.
 
+## The plugin is the norm
+
+The plugin, its agents and the rules of the machine are the norm. The projects
+are adapted to them, and not the other way round.
+
+- When a rule of the machine is not met by a project, the project is adapted:
+  its configuration, its code, its tests. A missing category of the tests, a
+  suite that does not run against the preview and a build that does not fit
+  the preview runtime are all work on the project.
+- A change to the plugin is a task of its own. The human decides it, and the
+  implementer names it in the report when a rule of the machine cannot be met
+  by the project.
+
+The three roles carry the rule in the words of the global agents:
+
+| Agent | The rule |
+| --- | --- |
+| `orchestrator` | The rules of the machine are a part of the spec. The orchestrator does not weaken a rule of the machine for the sake of a project, and it knows that a test command in the spec overrides the categories of the project |
+| `implementer` | The implementer adapts the project — its configuration, its code, its tests — when a rule of the machine is not met. A change to the plugin is not part of the task: it is a task of its own that the implementer names in the report |
+| `reviewer` | A finding names the project and the place in the project where the rule of the machine is not met. The reviewer never asks for a change to the plugin for a rule that the machine sets |
+
+The rule of the categories is the rule of the machine that the pipeline
+enforces: the criterion of the categories goes into the spec of every task and
+onto the checklist of the reviewer.
+
 ## The tools
 
 | Tool | Who calls it | What it does |
@@ -322,7 +347,7 @@ Categories the reviewer accepted: unit, e2e
 ### The rules of the agents
 
 The three roles carry the rule of the categories, in the words of the global
-agents:
+agents. The rule itself is in "The plugin is the norm" above.
 
 | Agent | The rule |
 | --- | --- |

@@ -92,6 +92,13 @@ describe("the criterion that the plugin appends", () => {
   it("names the criterion after the categories that the machine requires", () => {
     expect(testCategoryCriterion(["e2e"], [])).toContain("(e2e)")
   })
+
+  it("keeps the meaning of the criterion and says that the project is adapted", () => {
+    const criterion = testCategoryCriterion(["unit", "e2e"], [UNIT])
+    expect(criterion).toContain("run against the preview of the worktree")
+    expect(criterion).toContain("FLOW_DEV_URL")
+    expect(criterion).toContain("the change belongs to the project, not to the plugin")
+  })
 })
 
 describe("the summary of the flow", () => {
