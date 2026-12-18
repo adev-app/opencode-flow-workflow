@@ -110,6 +110,58 @@ describe("the loop of the review", () => {
       }),
     ).rejects.toThrow(/requested changes/)
   })
+
+  it("stops before the tests when the flow is cancelled while the implementer works", async () => {
+    const flow = flowOf()
+    let verified = false
+    let reviewed = false
+    await expect(
+      workCycle({
+        flow,
+        prompt: "the first prompt",
+        implement: async () => {
+          flow.state = "cancelled"
+          return "the report of the implementer"
+        },
+        verify: async () => {
+          verified = true
+          return GREEN
+        },
+        review: async () => {
+          reviewed = true
+          return `the change is good\n\n${MARKER_APPROVED}`
+        },
+        maxFixRounds: 3,
+        maxReviewRounds: 2,
+      }),
+    ).rejects.toThrow(/cancelled/)
+    // The worktree of a cancelled flow may be gone, so no test command runs.
+    expect(verified).toBe(false)
+    expect(reviewed).toBe(false)
+  })
+
+  it("stops before the reviewer when the flow is cancelled during the tests", async () => {
+    const flow = flowOf()
+    let reviewed = false
+    await expect(
+      workCycle({
+        flow,
+        prompt: "the first prompt",
+        implement: async () => "the report of the implementer",
+        verify: async () => {
+          flow.state = "cancelled"
+          return GREEN
+        },
+        review: async () => {
+          reviewed = true
+          return `the change is good\n\n${MARKER_APPROVED}`
+        },
+        maxFixRounds: 3,
+        maxReviewRounds: 2,
+      }),
+    ).rejects.toThrow(/cancelled/)
+    expect(reviewed).toBe(false)
+  })
 })
 
 describe("the verdict of the reviewer", () => {

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import type { CommandResult } from "./types.ts"
 
 const MAX_OUTPUT = 40_000
@@ -45,6 +46,14 @@ export async function runCommand(options: {
   timeoutMs?: number
   env?: Record<string, string>
 }): Promise<CommandResult> {
+  if (!existsSync(options.cwd)) {
+    return {
+      ok: false,
+      exitCode: 1,
+      output: `The working directory ${options.cwd} does not exist.`,
+      timedOut: false,
+    }
+  }
   const timeoutMs = options.timeoutMs ?? 600_000
   return new Promise((resolve) => {
     let output = ""

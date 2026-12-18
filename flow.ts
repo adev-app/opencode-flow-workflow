@@ -471,6 +471,13 @@ export function reviewDecision(
   }
 }
 
+/** The flow cannot go on once it was cancelled. */
+function stopIfCancelled(flow: FlowRecord): void {
+  if (flow.state === "cancelled") {
+    throw new Error(`The flow ${flow.id} was cancelled.`)
+  }
+}
+
 /**
  * The cycle of the work of a task: implement, verify, review.
  *
@@ -510,10 +517,13 @@ export async function workCycle(options: {
   let report = ""
 
   for (;;) {
+    stopIfCancelled(flow)
     flow.state = "implementing"
     report = parseReport(await options.implement(prompt))
+    stopIfCancelled(flow)
 
     const verification = await options.verify()
+    stopIfCancelled(flow)
     if (!verification.ok) {
       flow.fixRounds++
       if (flow.fixRounds > options.maxFixRounds) {
@@ -537,6 +547,7 @@ export async function workCycle(options: {
       requiredCategories: options.requiredCategories,
       categories: options.categories,
     })
+    stopIfCancelled(flow)
     if (!decision.found) {
       throw new Error(
         `The reviewer did not return a verdict. Its last message was:\n\n${decision.findings.slice(0, 4000)}`,
@@ -687,9 +698,13 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       implement: async (text) =>
         await promptAndWait(ctx, flow.implementerSessionID!, text, limits.stepTimeoutMs, [MARKER_REPORT]),
       verify: async () => {
+        // A cancelled flow never builds a preview or runs the tests in a
+        // worktree that may already be gone.
+        stopIfCancelled(flow)
         // The preview of the worktree, built with the code of the implementer.
         // The tests of the project run against it.
         const built = await buildDevelopmentPreview(ctx, flow, config, preview)
+        stopIfCancelled(flow)
         const env = {
           ...config.test.env,
           ...built.env,
@@ -706,6 +721,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
           timeoutMs: config.test.timeoutMs,
           env,
         })
+        stopIfCancelled(flow)
         const failedTests = testOutcomes.filter((outcome) => !outcome.ok)
         if (failedTests.length > 0) {
           return {
@@ -719,6 +735,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
 
         flow.state = "checking"
         checkOutcomes = await runChecks(ctx, flow, config, built.env)
+        stopIfCancelled(flow)
         const blocking = checkOutcomes.filter((outcome) => !outcome.ok && outcome.severity === "error")
         if (blocking.length > 0) {
           return {
@@ -779,6 +796,7 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
     // names them.
     const acceptedCategories = cycle.acceptedCategories
     approved = cycle.approved
+    stopIfCancelled(flow)
     flow.state = "merging"
 
     // ---------------------------------------------------------------- merge
