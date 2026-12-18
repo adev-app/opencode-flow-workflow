@@ -21,18 +21,42 @@ depend on any other project.
 ## Install
 
 ```bash
-git clone <this repository> flow
-bash flow/install.sh
+curl -fsSL https://raw.githubusercontent.com/adev-app/opencode-flow-workflow/main/install.sh | bash
 ```
 
-The installer copies the agents, the skills and the global instructions into
-the configuration of OpenCode, installs the plugin with its tests, merges the
-`opencode.jsonc` without losing the keys that are already there, and installs
-the official shadcn skill when it is missing.
+That one command installs the machine completely. It
 
-The installed plugin is a package of its own: it keeps its `package.json` and
-its tests, so `npm install && npm test` runs the tests of the plugin in
+- downloads the package itself when it runs from a pipe: it clones the
+  repository into a temporary folder, installs the package from there and
+  removes the folder afterwards,
+- installs the plugin with its tests, merges the `opencode.jsonc` without
+  losing the keys that are already there, and installs the official shadcn
+  skill when it is missing,
+- asks for the settings of the machine — the local domain, the DNS server,
+  the folder of the projects, the ports of the proxy and the token of
+  GitHub — and it remembers them,
+- takes the dependencies with it: the npm dependencies of the installed
+  copy, the browsers of the e2e tests in the cache of the machine
+  (`~/.cache/ms-playwright`) and their system libraries.
+
+It needs the **root user** for the trust store of the machine and for the
+ports 80 and 443. Every step that needs the root user says so and names the
+step.
+
+The repository that the script downloads is a constant of the script. The
+environment variable `FLOW_REPOSITORY_URL` changes it.
+
+The installed plugin is a package of its own: it keeps its `package.json`
+and its tests, so `npm install && npm test` runs the tests of the plugin in
 `~/.config/opencode/plugins/flow`.
+
+A checkout of the repository installs the package without the questions:
+
+```bash
+git clone <this repository> flow
+bash flow/install.sh
+bash flow/install.sh --wizard   # and set the machine up, with questions
+```
 
 | Option | What it does |
 | --- | --- |
@@ -42,6 +66,7 @@ its tests, so `npm install && npm test` runs the tests of the plugin in
 | `bash install.sh --with-shadcn` | install the official shadcn skill again |
 | `bash install.sh --without-shadcn` | skip the official shadcn skill |
 | `bash install.sh --wizard` | also set the machine up, with questions |
+| `bash install.sh --no-wizard` | install the package without the questions |
 
 The install is idempotent: a second run keeps every file that is already
 there.
@@ -75,6 +100,27 @@ it cannot do without the thing. The root user cannot be installed at all: it
 gets a question all the same, and the wizard says what it cannot do without
 it. The answers are remembered in the state directory of the machine, so a
 second run does not ask again.
+
+Then the wizard asks about the three levels of the installation. Every level
+gets a question of its own, and every answer is remembered:
+
+```text
+May the npm dependencies of the plugin be installed? [y/N]: y
+May the browsers of the e2e tests be installed? [y/N]: y
+May the system libraries of the browsers be installed? [y/N]: y
+```
+
+| Level | What it does | The command |
+| --- | --- | --- |
+| the npm dependencies of the plugin | `npm ci` in the installed copy, so that it runs its own tests | `npm ci` |
+| the browsers of the e2e tests | Chromium, the headless shell and ffmpeg, in the cache of the machine (`~/.cache/ms-playwright`), so that every project of the machine finds them | `npx playwright install chromium` |
+| the system libraries of the browsers | the libraries that the browser needs to start | `npx playwright install --with-deps chromium` |
+
+The browsers are installed globally, in the cache of the machine, and not in
+a folder of a project. The system libraries come with the command of the
+vendor: the wizard runs that command and never a package manager of the
+distribution itself. The command needs the root user, and the wizard says so
+and names the step when the machine does not have it.
 
 Then the wizard asks the questions of the setup:
 
@@ -554,6 +600,13 @@ the plugin. The plugin gives back a cleanup when it is unloaded, so that a
 reload never leaves a second proxy behind: the machine always has one
 proxy, and it holds the ports of the machine.
 
+The proxy of the machine starts only once per process. Before it binds
+anything, it asks the ports of the machine whether the proxy already
+answers there: when it does, nothing is started and the report says that
+the proxy of the machine is already running. An installation that writes
+many files and loads the plugin again and again therefore leaves one proxy
+on the ports of the machine, and no instance on the fallback ports.
+
 The close of the proxy ends the open connections instead of waiting for them,
 so that the port of the machine is free the moment the proxy stops. A copy of
 the plugin that finds the port busy waits for it and takes it over: a reload
@@ -602,6 +655,7 @@ flow/
 ├── github.ts         GitHub: the token, the API, the clone, the push, the sync
 ├── setup.ts, ca.ts, dns.ts, wizard.ts, wizard-cli.ts
 │   the setup of the machine: the wizard, the certificate authority, Docker
+├── levels.ts         the levels of the installation: the dependencies, the browsers
 ├── requirements.ts, distribution.ts
 │   the requirements of the machine and the distribution that it runs
 ├── hidden.ts         the hidden input of the secrets of the wizard

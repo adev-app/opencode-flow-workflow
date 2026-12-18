@@ -84,6 +84,39 @@ of OpenCode with them:
 `serveWebUi: false` takes the settings of the web UI away from the
 configuration of the machine, and the route is gone.
 
+`flow_setup` takes the levels of the installation with it:
+
+```jsonc
+{
+  "installPackageDependencies": true,
+  "installBrowsers": true,
+  "installBrowserLibraries": true
+}
+```
+
+## The installation
+
+One command installs the machine completely:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adev-app/opencode-flow-workflow/main/install.sh | bash
+```
+
+When the script runs from a pipe, it has no package around it: it clones the
+repository into a temporary folder, runs the installation from there and
+removes the folder afterwards. The clone is shallow, and it uses the token of
+the machine from `~/.config/gh/hosts.yml`. The token never appears in a
+command line: git reads it through a helper that reads it from a file that
+only the machine can read. When the machine has no token and the repository
+cannot be cloned without one, the script asks for a token with a hidden
+input.
+
+The repository is a constant of the script, and the environment variable
+`FLOW_REPOSITORY_URL` changes it.
+
+The installation is idempotent: a second run keeps every file that is already
+there and only does the steps that are new.
+
 ## What the scaffolding writes
 
 | File | Content |
@@ -462,6 +495,40 @@ May Docker be installed with the official installation of Docker? [y/N]: y
 
 The report of the wizard names every requirement: what was installed, what
 was kept as it is and what could not be done.
+
+### The levels of the installation
+
+The installation of the plugin is not enough: the machine needs the npm
+dependencies of the installed copy, the browsers of the e2e tests and the
+system libraries of those browsers. Every level gets a question of its own,
+and the answer of the human is remembered in
+`~/.local/state/opencode/flow/levels.json`, outside of every repository. A
+second run of the wizard asks nothing again.
+
+| Level | What it does | The command |
+| --- | --- | --- |
+| `packageDependencies` | `npm ci` in the installed copy, so that it runs its own tests | `npm ci` |
+| `browsers` | Chromium, the headless shell and ffmpeg, in the cache of the machine (`~/.cache/ms-playwright`), so that every project of the machine finds them | `npx playwright install chromium` |
+| `browserLibraries` | the system libraries that the browser needs to start | `npx playwright install --with-deps chromium` |
+
+The browsers are installed globally, in the cache of the machine, and not in a
+folder of a project. The command of the vendor installs them with
+`PLAYWRIGHT_BROWSERS_PATH`, so that the machine and every project of the
+machine look in the same place.
+
+The system libraries come with the command of the vendor: the wizard runs
+that command and never a package manager of the distribution itself. The
+command needs the root user. When the wizard does not have it, the report
+names the step and the command that installs it:
+
+```text
+What could not be done:
+  - the system libraries of the browsers: The system libraries of the browsers need the root user. Run this step by hand: sudo npx playwright install --with-deps chromium
+```
+
+The tool `flow_setup` takes the three levels as well, with
+`installPackageDependencies`, `installBrowsers` and
+`installBrowserLibraries`.
 
 ### The folder of the projects
 
@@ -889,6 +956,15 @@ The machine has one proxy, and it holds the ports of the machine.
 - The registry of the proxy lives on the global object of the process. A
   copy of the plugin that is loaded again closes the proxy of the copy
   before it, even when the module is evaluated again.
+- The proxy of the machine starts only once per process. Before it binds
+  anything, it asks the ports of the machine whether the proxy already
+  answers there: when it does, nothing is started and the report says that
+  the proxy of the machine is already running. An installation that writes
+  many files and loads the plugin again and again leaves one proxy on the
+  ports of the machine, and no instance on the fallback ports.
+- The copy of the plugin that runs now takes the proxy over, and it gets a
+  new token. The cleanup of the copy before it does not close the proxy any
+  more: the copy that owns the proxy closes it.
 - A copy of the plugin that finds the port of the machine busy waits for it
   and takes it over: a reload of the plugin is not a failure of the machine.
   The notes of the status say that the port was taken over.
