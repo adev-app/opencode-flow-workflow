@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # Install the flow workflow into an OpenCode configuration.
 #
+#   curl -fsSL https://raw.githubusercontent.com/adev-app/opencode-flow-workflow/main/install.sh | bash
+#
 #   bash install.sh                 # into ~/.config/opencode
 #   bash install.sh /path/to/config # into another configuration directory
 #   bash install.sh --force         # overwrite the existing files
 #   bash install.sh --with-shadcn   # also install the official shadcn skill
 #   bash install.sh --wizard        # also set the machine up, with questions
+#   bash install.sh --no-wizard     # install the package without the questions
+#
+# When the script runs from a pipe, it has no package of its own: it clones
+# the repository into a temporary folder, runs the installation from there
+# and removes the folder afterwards. The guided setup of the machine is part
+# of that installation: the command above sets the machine up.
 #
 # The package is self contained: the global agents, the skills and the
 # templates of the projects all live inside it. Copying this folder to
@@ -13,12 +21,200 @@
 
 set -euo pipefail
 
-PACKAGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The repository that the script downloads when it runs from a pipe.
+REPOSITORY_URL="${FLOW_REPOSITORY_URL:-https://github.com/adev-app/opencode-flow-workflow.git}"
+
+# The file of the GitHub CLI. The token of the machine lives in there.
 HOME_DIR="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
+GH_HOSTS_FILE="$HOME_DIR/.config/gh/hosts.yml"
+
 CONFIG_DIR="${OPENCODE_CONFIG_DIR:-$HOME_DIR/.config/opencode}"
 FORCE=""
 SHADCN="auto"
 WIZARD="no"
+
+say() { printf '%s\n' "$*"; }
+
+# The folder of the package. It is empty when the script runs from a pipe:
+# bash reads the script from the standard input and there is no file.
+script_dir() {
+  local source="${BASH_SOURCE[0]:-}"
+  case "$source" in
+    "" | /dev/stdin) return 0 ;;
+  esac
+  (cd "$(dirname "$source")" 2>/dev/null && pwd) || return 0
+}
+
+# Is this folder the package of the workflow? A checkout of the repository
+# has the package of the plugin, the global assets and the installer.
+is_a_checkout() {
+  [ -n "$1" ] || return 1
+  [ -f "$1/package.json" ] || return 1
+  [ -d "$1/global" ] || return 1
+  [ -f "$1/install.sh" ] || return 1
+  return 0
+}
+
+# The token of the machine, from the file of the GitHub CLI.
+#
+# The file is outside of every repository, and the token never appears in a
+# command line: git reads it through a helper.
+token_of_the_machine() {
+  [ -f "$GH_HOSTS_FILE" ] || return 0
+  local line
+  line="$(grep -m1 -E '^[[:space:]]*oauth_token:' "$GH_HOSTS_FILE" || true)"
+  [ -n "$line" ] || return 0
+  line="${line#*:}"
+  line="${line# }"
+  line="${line#\"}"
+  line="${line%\"}"
+  line="${line#\'}"
+  line="${line%\'}"
+  printf '%s' "$line"
+}
+
+# Ask a secret without showing it.
+#
+# The answer comes from the standard input when the script comes from a file.
+# When the script comes from a pipe, the standard input carries the script
+# itself: the answer comes from the terminal then, and there is no answer at
+# all when the machine has no terminal.
+ask_hidden() {
+  local question="$1" answer=""
+  local source="/dev/stdin"
+  if [ -z "$PACKAGE_DIR" ]; then
+    source="/dev/tty"
+    if ! (: > /dev/tty) 2>/dev/null; then
+      return 0
+    fi
+  fi
+  # The question goes to the error output: the answer is read from the
+  # standard output of this function.
+  printf '%s' "$question" >&2
+  if [ "$source" = "/dev/tty" ]; then
+    stty -echo < /dev/tty 2>/dev/null || true
+    IFS= read -r answer < /dev/tty || answer=""
+    stty echo < /dev/tty 2>/dev/null || true
+  elif [ -t 0 ]; then
+    stty -echo 2>/dev/null || true
+    IFS= read -r answer || answer=""
+    stty echo 2>/dev/null || true
+  else
+    IFS= read -r answer || answer=""
+  fi
+  printf '\n' >&2
+  printf '%s' "$answer"
+}
+
+# The helper that gives the token of the machine to git.
+#
+# The token is in a file that only the machine can read, and the helper
+# reads it from there: it never appears in a command line.
+write_askpass() {
+  local file="$1"
+  cat > "$file" <<'HELPER'
+#!/bin/sh
+# The helper of git: it gives the user name and the token of the machine.
+case "$1" in
+  *[Uu]sername*) printf '%s\n' "x-access-token" ;;
+  *) cat "$FLOW_INSTALL_TOKEN_FILE" ;;
+esac
+HELPER
+  chmod 700 "$file"
+}
+
+# Clone the repository with the token of the machine.
+#
+# The token is in a file that only the machine can read, and git reads it
+# through the helper: the token never appears in a command line.
+clone_with_token() {
+  local token="$1" target="$2"
+  rm -rf "$target"
+  printf '%s' "$token" > "$temporary/token"
+  chmod 600 "$temporary/token"
+  write_askpass "$temporary/askpass"
+  FLOW_INSTALL_TOKEN_FILE="$temporary/token" \
+    GIT_ASKPASS="$temporary/askpass" \
+    GIT_TERMINAL_PROMPT=0 \
+    git clone --depth 1 "$REPOSITORY_URL" "$target"
+}
+
+# Download the package and install it from there.
+#
+# The script runs from a pipe: there is no package around it. The repository
+# is cloned into a temporary folder, the installation runs from that folder
+# and the folder goes away afterwards.
+bootstrap() {
+  if [ "${FLOW_INSTALL_FROM_CLONE:-}" = "yes" ]; then
+    say "The package of the workflow is not there. The installation stops here."
+    exit 1
+  fi
+
+  local temporary
+  temporary="$(mktemp -d "${TMPDIR:-/tmp}/flow-install-XXXXXX")"
+  # The folder goes away when the installation ends, whatever it does.
+  trap 'rm -rf "$temporary"' EXIT
+
+  say "The flow workflow is downloaded into $temporary"
+  say "The repository: $REPOSITORY_URL"
+
+  local token
+  token="$(token_of_the_machine)"
+  local checkout="$temporary/checkout"
+  local cloned="no"
+
+  if [ -n "$token" ]; then
+    say "The token of the machine is used for the clone."
+    if clone_with_token "$token" "$checkout"; then
+      cloned="yes"
+    fi
+  fi
+  if [ "$cloned" = "no" ]; then
+    # The repository is public: the clone works without a token.
+    if git clone --depth 1 "$REPOSITORY_URL" "$checkout"; then
+      cloned="yes"
+    else
+      say "The repository could not be cloned without a token."
+      token="$(ask_hidden "The GitHub token (an empty answer stops the installation): ")"
+      if [ -n "$token" ] && clone_with_token "$token" "$checkout"; then
+        cloned="yes"
+      fi
+    fi
+  fi
+  if [ "$cloned" = "no" ]; then
+    say "The repository could not be cloned: $REPOSITORY_URL"
+    exit 1
+  fi
+
+  if [ ! -f "$checkout/install.sh" ]; then
+    say "The repository does not hold the installer: $checkout/install.sh is missing."
+    exit 1
+  fi
+
+  # The guided setup of the machine is part of the installation from a pipe:
+  # the command installs the machine completely. The human may say no.
+  local args=("$@")
+  local wants_wizard="ask"
+  for argument in "$@"; do
+    case "$argument" in
+      --wizard) wants_wizard="yes" ;;
+      --no-wizard) wants_wizard="no" ;;
+    esac
+  done
+  if [ "$wants_wizard" = "ask" ]; then
+    args=(--wizard ${args[@]+"${args[@]}"})
+  fi
+
+  local status=0
+  FLOW_INSTALL_FROM_CLONE="yes" bash "$checkout/install.sh" ${args[@]+"${args[@]}"} || status=$?
+  exit $status
+}
+
+# The package is not around: it comes from the repository.
+PACKAGE_DIR="$(script_dir)"
+if ! is_a_checkout "$PACKAGE_DIR"; then
+  bootstrap "$@"
+fi
 
 for argument in "$@"; do
   case "$argument" in
@@ -26,12 +222,11 @@ for argument in "$@"; do
     --with-shadcn) SHADCN="yes" ;;
     --without-shadcn) SHADCN="no" ;;
     --wizard) WIZARD="yes" ;;
+    --no-wizard) WIZARD="no" ;;
     /*) CONFIG_DIR="$argument" ;;
     *) echo "Unknown argument: $argument" >&2; exit 1 ;;
   esac
 done
-
-say() { printf '%s\n' "$*"; }
 
 # Can the node of this machine run a file of TypeScript? Node understands
 # typescript itself since 22.6.
