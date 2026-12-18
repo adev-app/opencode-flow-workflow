@@ -7,6 +7,7 @@ import {
   requiredCategoriesOf,
   slugify,
   testCategoriesOf,
+  testCategoriesOfProject,
 } from "./config.ts"
 import {
   ghHostsPath,
@@ -443,7 +444,7 @@ export type ReviewDecision = {
  */
 export function reviewDecision(
   text: string,
-  options: { requiredCategories?: string[]; categories?: TestCommand[] } = {},
+  options: { requiredCategories?: string[] } = {},
 ): ReviewDecision {
   const verdict = parseVerdict(text)
   if (!verdict.found) {
@@ -507,8 +508,6 @@ export async function workCycle(options: {
   maxReviewRounds: number
   /** The categories of the tests that the machine requires. */
   requiredCategories?: string[]
-  /** The categories of the tests that the project has. */
-  categories?: TestCommand[]
   /** The flow tells the human what happens. */
   notify?: (text: string) => Promise<void> | void
 }): Promise<WorkCycle> {
@@ -545,7 +544,6 @@ export async function workCycle(options: {
     flow.state = "reviewing"
     const decision = reviewDecision(await options.review(report), {
       requiredCategories: options.requiredCategories,
-      categories: options.categories,
     })
     stopIfCancelled(flow)
     if (!decision.found) {
@@ -589,6 +587,24 @@ function flowSummary(flow: FlowRecord): string {
   return lines.join("\n")
 }
 
+/**
+ * The categories of the tests of the project, as they are right now.
+ *
+ * The implementer may add a category while it works: the configuration of
+ * the worktree then names it, and the flow has to run it and the reviewer
+ * has to see it. The categories of the worktree win over the ones the flow
+ * started with, so that the loop can end: a category that the implementer
+ * built is not asked for again.
+ *
+ * A task that fixed the test command keeps it: the categories of the
+ * project are not its business.
+ */
+function categoriesOfWorktree(flow: FlowRecord, fallback: TestCommand[]): TestCommand[] {
+  if (flow.spec.testCommand || !flow.worktreeDir) return fallback
+  const categories = testCategoriesOfProject(flow.worktreeDir)
+  return categories && categories.length > 0 ? categories : fallback
+}
+
 /** The whole pipeline: worktree, implementer, tests, checks, reviewer, merge. */
 export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): Promise<void> {
   // The preview of the project. It is built again after every change of the
@@ -610,15 +626,17 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
     }
     // The categories of the tests. The test command of the task wins over
     // them, and a project with only one test command runs it as the
-    // category `unit`.
-    const categories = flow.spec.testCommand
+    // category `unit`. The list is read again before every round, so that a
+    // category that the implementer built is run and reviewed.
+    let categories = flow.spec.testCommand
       ? [{ name: "unit", command: flow.spec.testCommand }]
       : testCategoriesOf(config, flow.testCommand)
     flow.testCategories = categories
-    // The policy of the categories is a rule of the machine. A project with
-    // more than the category `unit` gets the criterion of the categories in
-    // its spec: the criterion stands in the prompt of the implementer and on
-    // the checklist of the reviewer.
+    // The policy of the categories is a rule of the machine. When the machine
+    // requires at least one category, the task gets the criterion of the
+    // categories in its spec: the criterion stands in the prompt of the
+    // implementer and on the checklist of the reviewer. A machine that
+    // requires nothing has no rule of the categories at all.
     const required = requiredCategoriesOf(config)
     flow.requiredTestCategories = required
     flow.spec = withTestCategoryCriterion(flow.spec, required, categories)
@@ -701,6 +719,10 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
         // A cancelled flow never builds a preview or runs the tests in a
         // worktree that may already be gone.
         stopIfCancelled(flow)
+        // The implementer may have added a category while it worked: the
+        // categories of the worktree are the ones that run now.
+        categories = categoriesOfWorktree(flow, categories)
+        flow.testCategories = categories
         // The preview of the worktree, built with the code of the implementer.
         // The tests of the project run against it.
         const built = await buildDevelopmentPreview(ctx, flow, config, preview)
@@ -786,7 +808,6 @@ export async function runFlow(ctx: Ctx, flow: FlowRecord, config: FlowConfig): P
       maxFixRounds: limits.maxFixRounds,
       maxReviewRounds: limits.maxReviewRounds,
       requiredCategories: required,
-      categories,
       notify: async (text) => {
         await sendUpdate(ctx, flow, config, text)
       },

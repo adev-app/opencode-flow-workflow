@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import {
   defaultConfig,
@@ -7,6 +10,7 @@ import {
   requiredCategoriesOfAnswer,
   slugify,
   testCategoriesOf,
+  testCategoriesOfProject,
 } from "../config.ts"
 
 describe("the three levels of the configuration", () => {
@@ -53,6 +57,37 @@ describe("the three levels of the configuration", () => {
   it("keeps a project with only a test command as the category unit", () => {
     const config = mergeConfig(defaultConfig(), { test: { command: "npm test" } })
     expect(testCategoriesOf(config)).toEqual([{ name: "unit", command: "npm test" }])
+  })
+
+  it("reads the categories of a project again while a task runs", () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-config-"))
+    // A project without a configuration file names no category.
+    expect(testCategoriesOfProject(directory)).toBeUndefined()
+
+    const path = join(directory, ".opencode")
+    mkdirSync(path, { recursive: true })
+    writeFileSync(
+      join(path, "flow.json"),
+      JSON.stringify({ test: { categories: [{ name: "unit", command: "npm test" }] } }),
+    )
+    expect(testCategoriesOfProject(directory)).toEqual([{ name: "unit", command: "npm test" }])
+
+    // The implementer adds a category: the flow has to see it.
+    writeFileSync(
+      join(path, "flow.json"),
+      JSON.stringify({
+        test: {
+          categories: [
+            { name: "unit", command: "npm test" },
+            { name: "e2e", command: "npm run test:e2e" },
+          ],
+        },
+      }),
+    )
+    expect(testCategoriesOfProject(directory)).toEqual([
+      { name: "unit", command: "npm test" },
+      { name: "e2e", command: "npm run test:e2e" },
+    ])
   })
 
   it("runs the categories of the configuration instead of the whole command", () => {

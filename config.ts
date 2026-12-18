@@ -102,6 +102,19 @@ export function testCategoriesOf(config: FlowConfig, command?: string): TestComm
 }
 
 /**
+ * The categories of the tests that the configuration of a project names.
+ *
+ * The file of a project is read again while a task runs: the implementer may
+ * add a category to it. A file that is not there, that is broken or that
+ * names no category leaves the categories of the caller alone.
+ */
+export function testCategoriesOfProject(dir: string): TestCommand[] | undefined {
+  const file = readJsonFile(join(dir, ".opencode", "flow.json"))
+  if (file === undefined) return undefined
+  return parseTestCategories(asRecord(asRecord(file).test).categories)
+}
+
+/**
  * The categories of the tests that the machine requires.
  *
  * The names come from the outside, so they are checked before they are used:

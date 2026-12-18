@@ -109,8 +109,9 @@ export type SetupConfig = {
    * The categories of the tests that every project of the machine has.
    *
    * They are a rule of the machine and not a wish of a project: the plugin
-   * appends the criterion of the categories to the spec of a task whose
-   * project has more than the category `unit`.
+   * appends the criterion of the categories to the spec of a task when the
+   * machine requires at least one category. An empty list switches the rule
+   * of the categories off.
    */
   requiredTestCategories?: string[]
 }
