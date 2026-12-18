@@ -920,7 +920,8 @@ project with a database, a secret or an address of its own needs it.
 
 - A value is either a literal of the configuration of the project, or the name
   of a variable of the environment of the machine in the form `${NAME}`. The
-  environment of the machine is the environment of the server of OpenCode.
+  environment of the machine is the environment of the server of OpenCode: a
+  secret of the machine belongs there and not in the repository.
 - The variables are merged field by field: a variable that the project names
   wins over the one of the machine, and a variable that the project says
   nothing about stays as it is.
