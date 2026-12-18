@@ -569,7 +569,7 @@ export function addTools(ctx: Ctx): (editor: any) => void {
     editor.add({
       name: "flow_setup",
       description:
-        "Set the machine up: the local domain, the DNS server, the folder of the projects, the certificate authority of the machine, the trust store of the machine and Docker. Without answers it asks the questions that are still open, with answers it does the work and reports what it did, what it skipped and what it could not do. A setup that runs twice changes nothing.",
+        "Set the machine up: the local domain, the DNS server, the folder of the projects, the certificate authority of the machine, the trust store of the machine, Docker, the npm dependencies of the plugin, the browsers of the e2e tests and their system libraries. Without answers it asks the questions that are still open, with answers it does the work and reports what it did, what it skipped and what it could not do. A setup that runs twice changes nothing.",
       options: { codemode: false },
       input: {
         type: "object",
@@ -636,6 +636,21 @@ export function addTools(ctx: Ctx): (editor: any) => void {
             type: "boolean",
             description: "Start the daemon of Docker and enable it",
           },
+          installPackageDependencies: {
+            type: "boolean",
+            description:
+              "Install the npm dependencies of the installed copy of the plugin, so that it runs its own tests",
+          },
+          installBrowsers: {
+            type: "boolean",
+            description:
+              "Install the browsers of the e2e tests in the cache of the machine, so that every project finds them",
+          },
+          installBrowserLibraries: {
+            type: "boolean",
+            description:
+              "Install the system libraries of the browsers with the command of the vendor. It needs the root user",
+          },
           requiredTestCategories: {
             type: "array",
             items: { type: "string" },
@@ -667,6 +682,9 @@ export function addTools(ctx: Ctx): (editor: any) => void {
             installTrustStore: values.installTrustStore === true,
             installDocker: values.installDocker === true,
             startDocker: values.startDocker === true,
+            installPackageDependencies: values.installPackageDependencies === true,
+            installBrowsers: values.installBrowsers === true,
+            installBrowserLibraries: values.installBrowserLibraries === true,
           },
           // An answer that is different from the one that is already there is
           // a change the human asked for. A key is never overwritten silently.

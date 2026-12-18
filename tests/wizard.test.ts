@@ -87,13 +87,18 @@ const withoutDockerOrNetwork = machineWithout()
  * The answers of the wizard.
  *
  * The wizard asks about the requirements of the machine before the questions
- * of the setup: the first answer is the one about Docker.
+ * of the setup: the first answer is the one about Docker. The levels of the
+ * installation come next: every level gets a question of its own.
  */
 function inputFrom(
   answers: string[],
-  options: { requirements?: string[] } = {},
+  options: { requirements?: string[]; levels?: string[] } = {},
 ): Readable {
-  const lines = [...(options.requirements ?? ["n"]), ...answers]
+  const lines = [
+    ...(options.requirements ?? ["n"]),
+    ...(options.levels ?? ["n", "n", "n"]),
+    ...answers,
+  ]
   return Readable.from(lines.map((answer) => `${answer}\n`))
 }
 
@@ -214,7 +219,7 @@ describe("the guided setup of the machine", () => {
     const second = ["", "y", join(directory, "projects"), "443", "80", "", "", "n", "", "", "y", "n", "n"]
     const runs = [
       { answers: first, requirements: ["n"] },
-      { answers: second, requirements: [] },
+      { answers: second, requirements: [], levels: [] },
     ]
     for (const run of runs) {
       const input = inputFrom(run.answers, { requirements: run.requirements })
@@ -875,7 +880,7 @@ describe("the web UI of OpenCode", () => {
     const second = ["", "y", "", "", "", "", "", "y", "", "", "", "", "y", "n", "n"]
     const runs = [
       { answers: first, requirements: ["n"] },
-      { answers: second, requirements: [] },
+      { answers: second, requirements: [], levels: [] },
     ]
     for (const run of runs) {
       const input = inputFrom(run.answers, { requirements: run.requirements })
@@ -1068,6 +1073,10 @@ describe("the requirements of the machine", () => {
       "n",
       "n",
       "n",
+      // The levels of the installation come next.
+      "n",
+      "n",
+      "n",
       "local.test",
       "127.0.0.1",
       join(directory, "projects"),
@@ -1082,7 +1091,7 @@ describe("the requirements of the machine", () => {
       "n",
       "n",
     ]
-    const input = inputFrom(answers, { requirements: [] })
+    const input = inputFrom(answers, { requirements: [], levels: [] })
     const { stream, text } = sink()
 
     const report = await runWizard({
@@ -1139,6 +1148,10 @@ describe("the requirements of the machine", () => {
       // user are missing.
       "n",
       "n",
+      // The levels of the installation come next.
+      "n",
+      "n",
+      "n",
       "local.test",
       "127.0.0.1",
       join(directory, "projects"),
@@ -1153,7 +1166,7 @@ describe("the requirements of the machine", () => {
       "n",
       "n",
     ]
-    const input = inputFrom(answers, { requirements: [] })
+    const input = inputFrom(answers, { requirements: [], levels: [] })
     const { stream, text } = sink()
 
     const report = await runWizard({
@@ -1236,7 +1249,7 @@ describe("the requirements of the machine", () => {
     expect(firstSink.text()).toContain("May Docker be installed")
 
     // The second run remembers the answer: it does not ask again.
-    const second = inputFrom(secondAnswers, { requirements: [] })
+    const second = inputFrom(secondAnswers, { requirements: [], levels: [] })
     const secondSink = sink()
     const report = await runWizard({
       input: second as unknown as NodeJS.ReadableStream,
@@ -1254,6 +1267,127 @@ describe("the requirements of the machine", () => {
     expect(secondSink.text()).not.toContain("May Docker be installed")
     const docker = report.skipped.find((entry) => entry.action === "requirement docker")
     expect(docker?.detail).toContain("the human said no")
+  })
+})
+
+describe("the levels of the installation", () => {
+  it("asks one question for every level", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const input = inputFrom(answers)
+    const { stream, text } = sink()
+
+    await runWizard({
+      input: input as unknown as NodeJS.ReadableStream,
+      output: stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    // Every level of the installation gets a question of its own.
+    expect(text()).toContain("May the npm dependencies of the plugin be installed?")
+    expect(text()).toContain("May the browsers of the e2e tests be installed?")
+    expect(text()).toContain("May the system libraries of the browsers be installed?")
+  })
+
+  it("does not ask again about a level", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flow-wizard-"))
+    const configPath = join(directory, "flow.json")
+    const stateDir = join(directory, "state")
+    const answers = [
+      "local.test",
+      "127.0.0.1",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+    const secondAnswers = [
+      "",
+      "y",
+      join(directory, "projects"),
+      "443",
+      "80",
+      "",
+      "",
+      "n",
+      "",
+      "",
+      "y",
+      "n",
+      "n",
+    ]
+
+    const first = inputFrom(answers)
+    const firstSink = sink()
+    await runWizard({
+      input: first as unknown as NodeJS.ReadableStream,
+      output: firstSink.stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+    expect(firstSink.text()).toContain("May the browsers of the e2e tests be installed?")
+
+    // The second run remembers the answers of the levels: it asks nothing
+    // about them again.
+    const second = inputFrom(secondAnswers, { requirements: [], levels: [] })
+    const secondSink = sink()
+    await runWizard({
+      input: second as unknown as NodeJS.ReadableStream,
+      output: secondSink.stream as unknown as NodeJS.WritableStream,
+      configPath,
+      stateDir,
+      hostsPath: join(directory, "gh", "hosts.yml"),
+      runner: withoutDockerOrNetwork,
+      resolveDns,
+      detectDns: () => undefined,
+      machineIps: ["10.10.10.20"],
+      startProxy,
+    })
+
+    expect(secondSink.text()).not.toContain("May the browsers of the e2e tests be installed?")
+    expect(secondSink.text()).not.toContain("May the system libraries of the browsers be installed?")
+    // The answers of the levels live in the state directory of the machine.
+    const levels = JSON.parse(readFileSync(join(stateDir, "levels.json"), "utf8")) as {
+      answers: Record<string, { answer: string }>
+    }
+    expect(levels.answers.browsers?.answer).toBe("no")
+    expect(levels.answers.browserLibraries?.answer).toBe("no")
   })
 })
 
