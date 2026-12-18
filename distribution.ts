@@ -187,8 +187,8 @@ export function trustStoreOf(distribution: Distribution | undefined): TrustStore
  * The command that installs a tool with the package manager of the
  * distribution.
  *
- * The wizard never runs it: the packages of the distribution are not its
- * business. The command is there for the human.
+ * The command is there for the human: it needs the root user, and the
+ * wizard never runs it.
  */
 export function packageInstallCommand(distribution: Distribution | undefined, tool: string): string {
   switch (distribution?.family) {
@@ -205,5 +205,42 @@ export function packageInstallCommand(distribution: Distribution | undefined, to
     case "other":
     case undefined:
       return `sudo apt install ${tool}`
+  }
+}
+
+/**
+ * The command that installs a tool with the package manager of the
+ * distribution, without sudo and without a question.
+ *
+ * The wizard runs it with the rights it has, after the human has said yes.
+ * The flags of the family make the installation wait for no answer: the
+ * wizard must not stop in the middle of it.
+ *
+ * A distribution whose package manager the wizard does not know has no
+ * command: the wizard says so and gives the command of the human.
+ */
+export function packageManagerInstallCommand(
+  distribution: Distribution | undefined,
+  tool: string,
+): string | undefined {
+  // The name of the tool goes into a command line: only a name of a package
+  // is allowed there.
+  if (!/^[a-z0-9][a-z0-9+.-]*$/.test(tool)) return undefined
+  switch (distribution?.family) {
+    case "debian":
+      // A fresh Debian has no list of the packages yet: the update comes
+      // first, or the installation finds nothing.
+      return `apt-get update && apt-get install -y ${tool}`
+    case "rhel":
+      return `dnf install -y ${tool}`
+    case "alpine":
+      return `apk add --no-cache ${tool}`
+    case "suse":
+      return `zypper --non-interactive install ${tool}`
+    case "arch":
+      return `pacman -S --noconfirm ${tool}`
+    case "other":
+    case undefined:
+      return undefined
   }
 }

@@ -13,9 +13,9 @@ import { runShell, type CommandRunner } from "./runner.ts"
  * the answer of the human is remembered, and the report names what was done,
  * what was kept and what could not be done.
  *
- * The wizard never runs the package manager of the distribution: the
- * browsers come with the command of their vendor, and that command asks the
- * distribution for the system libraries when it needs the root user.
+ * The wizard never runs the package manager of the distribution for a level:
+ * the browsers come with the command of their vendor, and that command asks
+ * the distribution for the system libraries when it needs the root user.
  */
 
 /** The keys of the levels of the installation. */
@@ -45,8 +45,8 @@ export const PLAYWRIGHT_INSTALL_COMMAND = "npx -y playwright install chromium"
  * libraries.
  *
  * The command asks the distribution for the libraries. The wizard runs the
- * command of the vendor and never the package manager of the distribution
- * itself.
+ * command of the vendor for the level and never the package manager of the
+ * distribution itself.
  */
 export const PLAYWRIGHT_WITH_DEPS_COMMAND = "npx -y playwright install --with-deps chromium"
 

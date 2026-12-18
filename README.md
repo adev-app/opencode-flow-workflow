@@ -27,8 +27,9 @@ curl -fsSL https://raw.githubusercontent.com/adev-app/opencode-flow-workflow/mai
 That one command installs the machine completely. It
 
 - downloads the package itself when it runs from a pipe: it clones the
-  repository into a temporary folder, installs the package from there and
-  removes the folder afterwards,
+  repository into a temporary folder when the machine has git, and it
+  downloads an archive over HTTPS when it has not. It installs the package
+  from there and removes the folder afterwards,
 - installs the plugin with its tests, merges the `opencode.jsonc` without
   losing the keys that are already there, and installs the official shadcn
   skill when it is missing,
@@ -44,7 +45,22 @@ ports 80 and 443. Every step that needs the root user says so and names the
 step.
 
 The repository that the script downloads is a constant of the script. The
-environment variable `FLOW_REPOSITORY_URL` changes it.
+environment variable `FLOW_REPOSITORY_URL` changes it. The archive of the
+same repository comes with it, and the environment variable
+`FLOW_ARCHIVE_URL` changes that one.
+
+A machine without git is a machine that installs: the package comes from the
+archive, and the wizard asks for the tools that are missing — git, openssl and
+curl — before it asks anything else. When the package cannot be fetched at
+all, the installer stops with a plain message that names git and the command
+of the distribution:
+
+```text
+The package of the flow workflow could not be downloaded.
+This machine has no git, and the package could not be fetched.
+Install git with the package manager of your distribution, and run this command again:
+  apt install git
+```
 
 The installed plugin is a package of its own: it keeps its `package.json`
 and its tests, so `npm install && npm test` runs the tests of the plugin in
@@ -88,18 +104,43 @@ installs it, and every missing thing gets a question of its own:
 
 ```text
 The wizard checks what the machine needs before it asks anything:
-  - Docker is missing. Without it the previews of the machine cannot be built. Install it with: curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh
+  - Docker is missing. Without it the previews of the machine cannot be built. The wizard can install it with: curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh.
 May Docker be installed with the official installation of Docker? [y/N]: y
 ```
 
-A yes runs the installation of the vendor: the official installation of
-Docker, and the official script of Node. The wizard never runs the package
-manager of the distribution: the command of the distribution is printed for
-the human instead. A no leaves the machine as it is, and the wizard says what
-it cannot do without the thing. The root user cannot be installed at all: it
-gets a question all the same, and the wizard says what it cannot do without
-it. The answers are remembered in the state directory of the machine, so a
-second run does not ask again.
+`git`, `openssl` and `curl` come with the package manager of the
+distribution, and each of them gets a question of its own:
+
+```text
+May git be installed? [y/N]: y
+May openssl be installed? [y/N]: y
+May curl be installed? [y/N]: y
+```
+
+A yes runs the command of the package manager of the distribution, with the
+rights of the wizard: it never calls `sudo`, and the machine never waits for a
+password. The command of the family waits for no answer either, so that the
+installation goes to the end:
+
+| Distribution | The command of the wizard |
+| --- | --- |
+| Debian, Ubuntu | `apt-get update && apt-get install -y git` |
+| Fedora, RHEL, CentOS, Rocky, AlmaLinux | `dnf install -y git` |
+| Alpine | `apk add --no-cache git` |
+| openSUSE | `zypper --non-interactive install git` |
+| Arch | `pacman -S --noconfirm git` |
+
+The wizard reports the result: what was installed, or what failed and why. A
+machine whose distribution the wizard does not know has no package manager to
+run, and the report names the command of the human instead.
+
+Docker, Node and OpenCode keep the installation of their vendor: the official
+installation of Docker, the official script of Node and the official installer
+of OpenCode. A no leaves the machine as it is, and the wizard says what it
+cannot do without the thing. The root user cannot be installed at all: it gets
+a question all the same, and the wizard says what it cannot do without it. The
+answers are remembered in the state directory of the machine, so a second run
+does not ask again.
 
 Then the wizard asks about the three levels of the installation. Every level
 gets a question of its own, and every answer is remembered:
@@ -118,9 +159,9 @@ May the system libraries of the browsers be installed? [y/N]: y
 
 The browsers are installed globally, in the cache of the machine, and not in
 a folder of a project. The system libraries come with the command of the
-vendor: the wizard runs that command and never a package manager of the
-distribution itself. The command needs the root user, and the wizard says so
-and names the step when the machine does not have it.
+vendor: the wizard runs that command for the level and never a package
+manager of the distribution itself. The command needs the root user, and the
+wizard says so and names the step when the machine does not have it.
 
 Then the wizard asks the questions of the setup:
 
@@ -747,6 +788,10 @@ See [docs/plugin.md](docs/plugin.md) for every key.
 - `git`. The worktree, the commits and the merge are git.
 - `openssl`. The certificate authority of the machine is made with it.
 - `curl`. The API of GitHub is asked with it.
+
+  The wizard installs `git`, `openssl` and `curl` with the package manager of
+  the distribution, one question at a time, when they are missing.
+
 - Docker. The previews run in containers.
 - A runtime that understands TypeScript, for the wizard: `bun`, Node 22.6 or
   newer, `deno`, or `npx` with `tsx`.
