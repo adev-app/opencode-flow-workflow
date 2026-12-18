@@ -467,8 +467,10 @@ bash ~/.config/opencode/plugins/flow/install.sh --wizard
 
 Before the first question, the wizard checks what the machine needs. Every
 missing thing is named in plain language with the command that installs it,
-and every missing thing gets a question of its own. A missing thing is a
-question and not an error: the machine keeps working with what it has.
+and every missing thing gets a question of its own. An OpenCode that is
+there but older than the latest version gets the same question as a missing
+one, because the wizard updates it with the same installer. A missing thing
+is a question and not an error: the machine keeps working with what it has.
 
 The wizard asks exactly for the domain, the DNS server and the folder of the
 projects, and optionally for the HTTPS and HTTP ports and for the password of
@@ -498,10 +500,21 @@ about a missing tool before the answers of the setup.
 | `curl` | the API of GitHub | `curl --version` |
 | Docker | the previews, which run in containers | `docker --version` |
 | a runtime that understands TypeScript | the wizard, which is a program of TypeScript | `bun --version`, `node --version`, `deno --version`, `npx --version` |
+| OpenCode | the plugin runs inside OpenCode, and the web UI of OpenCode serves it | `opencode --version`, or `~/.opencode/bin/opencode --version`, and the latest version of the npm package `opencode-ai` |
 | the root user | the trust store of the machine and the ports 80 and 443 | the user id of the process |
 
 Node 22.6 or newer understands TypeScript without a flag. Deno understands
 it, and `npx` runs `tsx`, which understands it.
+
+OpenCode is checked like the other tools: the wizard looks for the binary on
+the PATH and at `~/.opencode/bin/opencode`, because the installer of OpenCode
+puts the binary there and a non-interactive shell does not always have that
+folder on its PATH. It asks the registry of npm for the latest version of the
+package `opencode-ai`, and it compares the versions the way the vendor prints
+them (`opencode v2.6.1`): as numbers, and tolerant of the "v". When the
+registry does not answer, the wizard says that the latest version is unknown
+and keeps the version that the machine has: an OpenCode without a known
+latest version is not asked about.
 
 Every missing thing gets a question of its own:
 
@@ -512,10 +525,12 @@ May Docker be installed with the official installation of Docker? [y/N]: y
 ```
 
 - A yes runs the installation of the vendor: the official installation of
-  Docker, and the official script of Node
-  (`https://nodejs.org/install.sh`). The wizard never runs the package
-  manager of the distribution: the command of the distribution is printed for
-  the human instead.
+  Docker, the official script of Node (`https://nodejs.org/install.sh`), and
+  the official installer of OpenCode (`https://opencode.ai/install`). The
+  installer of OpenCode puts the binary into `~/.opencode/bin`, so it needs
+  no root user. The wizard never runs the package manager of the
+  distribution: the command of the distribution is printed for the human
+  instead.
 - A no leaves the machine as it is, and the report says what the wizard
   cannot do without the thing.
 - The root user cannot be installed: it gets a question all the same, and the
